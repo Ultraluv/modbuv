@@ -1,7 +1,7 @@
 defmodule Modbuv.MixProject do
   use Mix.Project
 
-  @version "0.1.6"
+  @version "0.1.7"
   @source_url "https://github.com/Ultraluv/modbuv"
 
   def project do
