@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.1.8 - 2026-12-02
+
+### Telemetry & Diagnostics
+- **Connection & Serial Lifecycle Events**:
+  - Added `[:modbuv, :connection, :connect, :stop]` for TCP connect attempts (`connection_id`, `host`, `port`, `result`, `reason`, `duration`).
+  - Added `[:modbuv, :connection, :closed]` emitted once when an established TCP connection closes (`reason`: `:local_close`, `:peer_closed`, `{:tcp_error, r}`, `{:send_error, r}`, or `:protocol_error`, plus `inflight_count`).
+  - Added `[:modbuv, :serial, :open, :stop]` for RTU Master/Slave serial open attempts with normalized `reason` (`:permission_denied`, `:not_found`, `:busy`, `:invalid_device`) and `raw_reason` while preserving existing public return contracts.
+- **Unified Request Lifecycle & Terminal Classification**:
+  - Aligned `Modbuv.Tcp.Client` and `Modbuv.Rtu.Master` so `[:modbuv, :request, :start]` fires before entering transport send and every started request emits `[:modbuv, :request, :stop]` **exactly once** (including send failures and active-mode disconnects).
+  - Added `stage` (`:send | :response`), subdivided `result` (`:ok | :timeout | :exception | :closed | :error`), and `exception_code` on `[:modbuv, :request, :stop]`.
+- **Correlation & RTU Framing Diagnostics**:
+  - Added `start_address` and `quantity` to request metadata, `connection_id` (configurable via `:connection_id`) and `transaction_id` for TCP, and `tty` for RTU.
+  - Added per-request `crc_errors` and `dropped_bytes` measurements on RTU Master `[:modbuv, :request, :stop]` events.
+
+## 0.1.7 - 2026-11-30
+
+- Added protocol decoder fuzzing harness (`fuzz/fuzz_decoders.exs`), standalone runnable `examples/`, end-to-end `demos/plant_gateway_demo.exs`, GitHub Actions CI workflow, and `SECURITY.md`.
+
+## 0.1.6 - 2026-11-27
+
+- Updated dependency version constraints (`circuits_uart ~> 1.7`, `telemetry ~> 1.4`, `ex_doc ~> 0.40`).
+
+## 0.1.5 - 2026-11-23
+
+- **RTU Slave ID & Framing Hardening**:
+  - Enforced RTU slave address bounds (`1..247` unicast, `0` write-only broadcast) while keeping `0..255` for TCP.
+  - Added sliding-window resynchronization in `Modbuv.Rtu.Master` to discard stale other-slave frames and leading bus noise within the request deadline.
+  - Added immediate return (with optional `:turnaround_delay`) for RTU broadcast writes (`slave = 0`).
+
+## 0.1.4 - 2026-11-17
+
+- **TCP Client Passive Timeout Resilience**: Kept the TCP socket open on passive confirmation timeout instead of closing it, and drained stale responses with mismatched transaction IDs on subsequent requests.
+
+## 0.1.3 - 2026-11-12
+
+- Fixed invalid `Modbuv.Rtu.Telemetry` alias in `Modbuv.Rtu.Master`, eliminated duplicate owner dispatch in `Modbuv.Rtu.Transport.Virtual`, and resolved struct update compiler warnings.
+
+## 0.1.2 - 2026-11-12
+
+- Added pluggable `Modbuv.Rtu.Transport` behaviour (`Transport.UART`, `Transport.Virtual`) and in-memory `Modbuv.Rtu.VirtualBus` for hardware-free RTU simulation and testing.
+
+## 0.1.1 - 2026-11-08
+
+- Added `Modbuv.FcMap.merge/2`, runtime `set_fc_map/2` for TCP Server and RTU Slave, `:server_exception` / `:slave_exception` notifications, and flexible TCP custom write parsing.
+
 ## 0.1.0 - 2026-10-31
 
 ### Features
@@ -15,5 +60,5 @@
 - **In-Memory Model & Shared Agent**: Atomic multi-address writes, pure `Modbuv.Model` operations, and thread-safe `Modbuv.Model.Shared` Agent.
 - **Helpers**:
   - `Modbuv.CRC`: Fast, table-driven CRC16 calculation.
-  - `Modbuv.IEEE754`: 32-bit and 64-bit float conversions with big-endian (`:be`) and little-endian (`:le`) word order support.
+  - `Modbuv.IEEE754`: 32-bit float conversions with big-endian (`:be`) and little-endian (`:le`) word order support.
   - Comprehensive exception mapping covering standard codes (1..11) and vendor/zero codes.

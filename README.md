@@ -21,7 +21,7 @@ Unlike legacy libraries that bind commands to fixed atomic symbols (e.g., `:rhr`
 - **Atomic Multi-Writes**: All-or-nothing in-memory register/coil transactions.
 - **Pure Function Decoupling**: Pure PDU encoding/decoding and DB state transitions separate from OTP transport processes.
 - **Standard Helpers**: IEEE754 32-bit float conversions (big-endian and little-endian word orders) and fast table-driven CRC16.
-- **Telemetry**: Start/stop events with RTT for TCP Client and RTU Master requests.
+- **Telemetry & Diagnostics**: Structured `:telemetry` events for TCP connect/close, RTU serial open (with normalized reasons), unified request start/stop stages & results (`:ok`, `:timeout`, `:exception`, `:closed`, `:error`), correlation IDs, and RTU CRC/drop counters.
 
 ---
 
@@ -32,7 +32,7 @@ Add `modbuv` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:modbuv, "~> 0.1.0"}
+    {:modbuv, "~> 0.1.8"}
   ]
 end
 ```
@@ -49,7 +49,7 @@ Every request frame is represented as a 4-element tuple:
 
 | Field | Type | Description |
 |---|---|---|
-| `slave` | `0..255` | RTU slave address or TCP Unit ID |
+| `slave` | `1..247` (RTU) / `0..255` (TCP) | RTU unicast address (`0` allowed for write broadcast) or TCP Unit ID |
 | `fc` | `1..127` | Numeric Modbus function code |
 | `direction` | `:r \| :w` | `:r` for read, `:w` for write |
 | `width` | `:bit \| :reg` | `:bit` for coils/discrete inputs, `:reg` for 16-bit registers |
@@ -291,8 +291,23 @@ Modbuv.CRC.crc(<<0x01, 0x03, 0x00, 0x00, 0x00, 0x01>>) # => 0x0A84
 
 ### 8. Telemetry
 
-TCP Client and RTU Master requests emit `[:modbuv, :request, :start]` and
-`[:modbuv, :request, :stop]` events:
+`Modbuv.Tcp.Client`, `Modbuv.Rtu.Master`, and `Modbuv.Rtu.Slave` emit structured
+`:telemetry` events for connection/serial lifecycle and request execution:
+
+- **Connection & Serial Lifecycle**
+  - `[:modbuv, :connection, :connect, :stop]` — emitted on every TCP connect attempt (`duration`, `connection_id`, `host`, `port`, `result: :ok | :error`, `reason`).
+  - `[:modbuv, :connection, :closed]` — emitted once when an established TCP connection closes (`connection_id`, `reason: :local_close | :peer_closed | {:tcp_error, r} | {:send_error, r} | :protocol_error`, `inflight_count`).
+  - `[:modbuv, :serial, :open, :stop]` — emitted on every RTU serial open attempt (`role: :master | :slave`, `tty`, `result`, normalized `reason: :permission_denied | :not_found | :busy | ...`, `raw_reason`, `duration`).
+- **Request Lifecycle**
+  - `[:modbuv, :request, :start]` — emitted immediately before a request enters the transport send attempt.
+  - `[:modbuv, :request, :stop]` — emitted **exactly once** per request when it succeeds, times out, fails to send, receives a Modbus exception, or is aborted by disconnect.
+  - Measurements: `%{duration: native, monotonic_time: native}` (monotonic duration from the start of the send attempt; RTU responses also include `crc_errors` and `dropped_bytes`).
+  - Metadata: `transport`, `role`, `mode`, `slave`, `fc`, `start_address`, `quantity`, plus `connection_id` & `transaction_id` (TCP) or `tty` (RTU).
+  - Stop metadata adds:
+    - `stage`: `:send` or `:response`
+    - `result`: `:ok`, `:timeout`, `:exception`, `:closed`, or `:error`
+    - `reason`: `nil` on `:ok`, or the underlying error/exception atom
+    - `exception_code`: Modbus exception code (`1..11`) when `result == :exception`, otherwise `nil`
 
 ```elixir
 :telemetry.attach(
@@ -303,30 +318,30 @@ TCP Client and RTU Master requests emit `[:modbuv, :request, :start]` and
 
     IO.puts(
       "#{metadata.transport} #{metadata.slave}/#{metadata.fc} " <>
-        "rtt=#{rtt_us}us result=#{metadata.result}"
+        "stage=#{metadata.stage} result=#{metadata.result} rtt=#{rtt_us}us"
     )
   end,
   nil
 )
 ```
 
-- Stop measurements are `%{duration: native, monotonic_time: native}`; RTT is
-  `duration`.
-- Metadata is `%{transport: :tcp | :rtu, role: :client | :master, mode: :passive | :active, slave: slave, fc: fc}`.
-  The stop event adds `result: :ok | :error` and `reason: nil | term`.
-- Loss rate: count stop events with `result: :error` (for example
-  `reason: :timeout`).
-- Requests still in flight when the client is closed do not emit a stop event.
-  Active mode also has no per-request timeout, so a lost active response is not
-  reported. Use passive mode when you need loss detection.
-
 ---
 
-## Testing
+## Testing, Fuzzing & Examples
 
 ```bash
 # Run the standard suite (hardware-tagged tests excluded)
 mix test
+
+# Run protocol decoder & framer fuzzing harness (default 500 iterations x 14 decoders)
+mix run fuzz/fuzz_decoders.exs
+
+# Run the end-to-end plant gateway demo and standalone examples (no hardware required)
+mix run demos/plant_gateway_demo.exs
+mix run examples/tcp_client.exs
+mix run examples/rtu_virtual_bus.exs
+mix run examples/custom_fc.exs
+mix run examples/telemetry_observer.exs
 
 # Run the full suite including the two RTU virtual-serial tests
 socat -d -d pty,raw,echo=0,link=/tmp/modbuv_tnt0 pty,raw,echo=0,link=/tmp/modbuv_tnt1 &

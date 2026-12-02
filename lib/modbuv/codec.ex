@@ -73,6 +73,11 @@ defmodule Modbuv.Codec do
     end
   end
 
+  @doc false
+  @spec exception_code(term()) :: {:ok, 1..11} | :error
+  def exception_code(reason) when is_atom(reason), do: Map.fetch(@codes, reason)
+  def exception_code(_reason), do: :error
+
   @spec code_to_reason(0..255) :: atom() | {:unknown_exception, integer()}
   def code_to_reason(code) when is_integer(code) and code in 0..255 do
     Map.get(@exceptions, code, {:unknown_exception, code})

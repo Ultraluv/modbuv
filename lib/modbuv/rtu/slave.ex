@@ -9,7 +9,7 @@ defmodule Modbuv.Rtu.Slave do
   require Logger
 
   alias Modbuv.Rtu.Transport
-  alias Modbuv.{FcMap, Rtu}
+  alias Modbuv.{FcMap, Rtu, Telemetry}
   alias Modbuv.Model.Shared
   alias Modbuv.Rtu.Framer
 
@@ -81,12 +81,19 @@ defmodule Modbuv.Rtu.Slave do
     {:ok, model_pid} = Shared.start_link(model)
     {:ok, uart_pid} = transport.start_link()
 
+    started = System.monotonic_time()
+
+    open_result =
+      transport.open(
+        uart_pid,
+        tty,
+        [framing: {Framer, fc_map: fc_map}, active: true] ++ uart_opts
+      )
+
+    Telemetry.serial_open_stop(:slave, tty, started, open_result)
+
     status =
-      case transport.open(
-             uart_pid,
-             tty,
-             [framing: {Framer, fc_map: fc_map}, active: true] ++ uart_opts
-           ) do
+      case open_result do
         :ok -> :open
         {:error, _reason} -> :closed
       end

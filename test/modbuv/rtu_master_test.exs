@@ -42,10 +42,27 @@ defmodule Modbuv.RtuMasterTest do
     {:ok, master} = Master.start_link(tty: master_tty, timeout: 500)
     assert {:ok, [10]} = Master.request(master, {1, {3, :r, :reg}, 0, 1})
 
-    expected = %{transport: :rtu, role: :master, mode: :passive, slave: 1, fc: 3}
+    expected = %{
+      transport: :rtu,
+      role: :master,
+      mode: :passive,
+      slave: 1,
+      fc: 3,
+      start_address: 0,
+      quantity: 1,
+      tty: master_tty
+    }
+
     assert_receive {:telemetry, [:modbuv, :request, :start], ^expected}
     assert_receive {:telemetry, [:modbuv, :request, :stop], stop_metadata}
-    assert stop_metadata == Map.merge(expected, %{result: :ok, reason: nil})
+
+    assert stop_metadata ==
+             Map.merge(expected, %{
+               stage: :response,
+               result: :ok,
+               reason: nil,
+               exception_code: nil
+             })
 
     :ok = apply(Modbuv.Rtu.Slave, :stop, [slave])
     :ok = Master.stop(master)

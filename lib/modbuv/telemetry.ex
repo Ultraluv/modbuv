@@ -1,19 +1,36 @@
 defmodule Modbuv.Telemetry do
   @moduledoc """
-  Telemetry instrumentation for `Modbuv.Tcp.Client` and `Modbuv.Rtu.Master`
-  requests.
+  Telemetry instrumentation for `Modbuv.Tcp.Client`, `Modbuv.Rtu.Master`, and `Modbuv.Rtu.Slave`.
 
-  Each request emits `[:modbuv, :request, :start]` when it is sent and
-  `[:modbuv, :request, :stop]` when it completes, fails, or times out.
+  ## Events
 
-  Start measurements are `%{system_time: native}`. Stop measurements are
-  `%{duration: native, monotonic_time: native}`; convert `duration` with
-  `System.convert_time_unit/3` to get RTT.
+  ### Connection & Serial Lifecycle
+  * `[:modbuv, :connection, :connect, :stop]` — emitted on every TCP connect attempt.
+    * Measurements: `%{duration: native, monotonic_time: native}`
+    * Metadata: `%{transport: :tcp, role: :client, connection_id: term(), host: term(), port: integer(), result: :ok | :error, reason: term() | nil}`
+  * `[:modbuv, :connection, :closed]` — emitted once when an established TCP connection transitions to `:closed`.
+    * Measurements: `%{system_time: native}`
+    * Metadata: `%{transport: :tcp, role: :client, connection_id: term(), host: term(), port: integer(), reason: term(), inflight_count: non_neg_integer()}`
+  * `[:modbuv, :serial, :open, :stop]` — emitted on every RTU serial port open attempt.
+    * Measurements: `%{duration: native, monotonic_time: native}`
+    * Metadata: `%{transport: :rtu, role: :master | :slave, tty: term(), result: :ok | :error, reason: atom() | term() | nil, raw_reason: term() | nil}`
 
-  Metadata contains `:transport` (`:tcp` or `:rtu`), `:role` (`:client` or
-  `:master`), `:mode` (`:passive` or `:active`), `:slave`, and `:fc`. The stop
-  event adds `:result` (`:ok` or `:error`) and `:reason` (`nil` on success).
+  ### Request Lifecycle
+  * `[:modbuv, :request, :start]` — emitted immediately before a request enters the transport send attempt.
+    * Measurements: `%{system_time: native}`
+    * Metadata: `%{transport: :tcp | :rtu, role: :client | :master, mode: :passive | :active, slave: integer(), fc: integer(), start_address: integer() | nil, quantity: integer() | nil}` plus `connection_id` & `transaction_id` for TCP, or `tty` for RTU.
+  * `[:modbuv, :request, :stop]` — emitted exactly once when a request finishes, times out, fails to send, or is aborted by disconnect.
+    * Measurements: `%{duration: native, monotonic_time: native}` (monotonic duration from the start of the send attempt; RTU responses also include `crc_errors` and `dropped_bytes`).
+    * Metadata: all start metadata plus:
+      * `:stage` — `:send` or `:response`
+      * `:result` — `:ok`, `:timeout`, `:exception`, `:closed`, or `:error`
+      * `:reason` — `nil` on `:ok`, or the underlying error/exception reason
+      * `:exception_code` — Modbus exception code (`1..11` or raw integer) when `:result` is `:exception`, otherwise `nil`
   """
+
+  alias Modbuv.Codec
+
+  @closed_reasons [:closed, :econnreset, :enotconn, :epipe]
 
   @doc false
   @spec start(map()) :: integer()
@@ -28,38 +45,148 @@ defmodule Modbuv.Telemetry do
   end
 
   @doc false
-  @spec stop(map(), integer(), term()) :: :ok
-  def stop(metadata, started_at, result) do
+  @spec stop(map(), integer(), term(), keyword()) :: :ok
+  def stop(metadata, started_at, result, opts \\ []) do
     now = System.monotonic_time()
-    {status, reason} = normalize(result)
+    stage = Keyword.get(opts, :stage, :response)
+    extra_measurements = Keyword.get(opts, :measurements, %{})
+    {status, reason, exception_code} = classify(stage, result)
+
+    stop_metadata =
+      metadata
+      |> Map.put(:stage, stage)
+      |> Map.put(:result, status)
+      |> Map.put(:reason, reason)
+      |> Map.put(:exception_code, exception_code)
+
+    measurements =
+      Map.merge(
+        %{duration: now - started_at, monotonic_time: now},
+        extra_measurements
+      )
+
+    :telemetry.execute([:modbuv, :request, :stop], measurements, stop_metadata)
+  end
+
+  @doc false
+  @spec connect_stop(map(), integer(), :ok | {:ok, term()} | {:error, term()}) :: :ok
+  def connect_stop(conn_meta, started_at, result) do
+    now = System.monotonic_time()
+
+    {status, reason} =
+      case result do
+        :ok -> {:ok, nil}
+        {:ok, _} -> {:ok, nil}
+        {:error, reason} -> {:error, reason}
+      end
 
     metadata =
-      metadata
+      conn_meta
       |> Map.put(:result, status)
       |> Map.put(:reason, reason)
 
     :telemetry.execute(
-      [:modbuv, :request, :stop],
+      [:modbuv, :connection, :connect, :stop],
       %{duration: now - started_at, monotonic_time: now},
       metadata
     )
   end
 
   @doc false
-  @spec request_metadata(:tcp | :rtu, :client | :master, :passive | :active, tuple()) :: map()
+  @spec connection_closed(map(), term(), non_neg_integer()) :: :ok
+  def connection_closed(conn_meta, reason, inflight_count) do
+    metadata =
+      conn_meta
+      |> Map.put(:reason, reason)
+      |> Map.put(:inflight_count, inflight_count)
+
+    :telemetry.execute(
+      [:modbuv, :connection, :closed],
+      %{system_time: System.system_time(:native)},
+      metadata
+    )
+  end
+
+  @doc false
+  @spec serial_open_stop(:master | :slave, term(), integer(), :ok | {:error, term()}) :: :ok
+  def serial_open_stop(role, tty, started_at, result) do
+    now = System.monotonic_time()
+
+    {status, reason, raw_reason} =
+      case result do
+        :ok -> {:ok, nil, nil}
+        {:error, raw} -> {:error, normalize_serial_reason(raw), raw}
+      end
+
+    metadata = %{
+      transport: :rtu,
+      role: role,
+      tty: tty,
+      result: status,
+      reason: reason,
+      raw_reason: raw_reason
+    }
+
+    :telemetry.execute(
+      [:modbuv, :serial, :open, :stop],
+      %{duration: now - started_at, monotonic_time: now},
+      metadata
+    )
+  end
+
+  @doc false
+  @spec request_metadata(:tcp | :rtu, :client | :master, :passive | :active, tuple(), map()) ::
+          map()
   def request_metadata(
         transport,
         role,
         mode,
-        {slave, {fc, _direction, _width}, _address, _argument}
+        {slave, {fc, direction, _width}, address, argument},
+        extra \\ %{}
       ) do
-    %{transport: transport, role: role, mode: mode, slave: slave, fc: fc}
+    base = %{
+      transport: transport,
+      role: role,
+      mode: mode,
+      slave: slave,
+      fc: fc,
+      start_address: if(is_integer(address), do: address, else: nil),
+      quantity: extract_quantity(direction, argument)
+    }
+
+    Map.merge(base, extra)
   end
 
-  defp normalize(:ok), do: {:ok, nil}
-  defp normalize(nil), do: {:ok, nil}
-  defp normalize({:ok, _values}), do: {:ok, nil}
-  defp normalize(values) when is_list(values), do: {:ok, nil}
-  defp normalize({:error, reason}), do: {:error, reason}
-  defp normalize(other), do: {:error, other}
+  defp extract_quantity(:r, count) when is_integer(count), do: count
+  defp extract_quantity(:w, values) when is_list(values), do: length(values)
+  defp extract_quantity(:w, value) when is_integer(value), do: 1
+  defp extract_quantity(_direction, _argument), do: nil
+
+  defp classify(:send, {:error, reason}), do: {:error, reason, nil}
+  defp classify(_stage, :ok), do: {:ok, nil, nil}
+  defp classify(_stage, nil), do: {:ok, nil, nil}
+  defp classify(_stage, {:ok, _values}), do: {:ok, nil, nil}
+  defp classify(_stage, values) when is_list(values), do: {:ok, nil, nil}
+  defp classify(_stage, {:error, :timeout}), do: {:timeout, :timeout, nil}
+
+  defp classify(_stage, {:error, reason}) when reason in @closed_reasons,
+    do: {:closed, reason, nil}
+
+  defp classify(_stage, {:error, {:unknown_exception, code}}),
+    do: {:exception, {:unknown_exception, code}, code}
+
+  defp classify(_stage, {:error, reason}) do
+    case Codec.exception_code(reason) do
+      {:ok, code} -> {:exception, reason, code}
+      :error -> {:error, reason, nil}
+    end
+  end
+
+  defp classify(_stage, other), do: {:error, other, nil}
+
+  defp normalize_serial_reason(reason) when reason in [:eacces, :eperm], do: :permission_denied
+  defp normalize_serial_reason(reason) when reason in [:enoent, :enxio, :enodev], do: :not_found
+  defp normalize_serial_reason(reason) when reason in [:ebusy, :eagain], do: :busy
+  defp normalize_serial_reason(reason) when reason in [:einval, :enotty], do: :invalid_device
+  defp normalize_serial_reason(reason), do: reason
 end
