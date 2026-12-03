@@ -20,12 +20,13 @@ defmodule Modbuv.Rtu.Slave do
             transport: Transport.UART,
             uart_opts: [],
             fc_map: %{},
+            unit_fc_maps: %{},
             read_registers: nil,
             read_callback: nil,
             write_callback: nil,
             status: :closed
 
-  @doc "Starts the RTU slave GenServer. `params` must include `:tty` and `:model`, and may include `:active`, `:timeout`, `:uart_opts`, `:fc_map`, `:fc_map_mode` (`:merge` or `:replace`), `:read_registers`, `:read_callback`, and `:write_callback`."
+  @doc "Starts the RTU slave GenServer. `params` must include `:tty` and `:model`, and may include `:active`, `:timeout`, `:uart_opts`, `:fc_map`, `:unit_fc_maps`, `:fc_map_mode` (`:merge` or `:replace`), `:read_registers`, `:read_callback`, and `:write_callback`."
   @spec start_link(keyword(), keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(params, gen_opts \\ []) do
     GenServer.start_link(__MODULE__, {params, self()}, gen_opts)
@@ -44,7 +45,7 @@ defmodule Modbuv.Rtu.Slave do
   def request(pid, frame) do
     state = GenServer.call(pid, :state)
 
-    case lookup_entry(state.fc_map, frame) do
+    case lookup_entry(state, frame) do
       {:ok, entry} ->
         validate_entry!(entry, frame)
         GenServer.call(pid, {:request, frame})
@@ -89,6 +90,8 @@ defmodule Modbuv.Rtu.Slave do
     read_registers = Keyword.get(params, :read_registers)
 
     with {:ok, fc_map} <- FcMap.build(raw_fc_map, fc_map_mode),
+         {:ok, unit_fc_maps} <-
+           FcMap.build_unit_maps(Keyword.get(params, :unit_fc_maps, %{}), 1..247),
          :ok <- RequestCallbacks.validate(params) do
       parent_pid = if active, do: parent_pid
 
@@ -102,7 +105,8 @@ defmodule Modbuv.Rtu.Slave do
         transport.open(
           uart_pid,
           tty,
-          [framing: {Framer, fc_map: fc_map}, active: true] ++ uart_opts
+          [framing: {Framer, fc_map: fc_map, unit_fc_maps: unit_fc_maps}, active: true] ++
+            uart_opts
         )
 
       Telemetry.serial_open_stop(:slave, tty, started, open_result)
@@ -121,6 +125,7 @@ defmodule Modbuv.Rtu.Slave do
         transport: transport,
         uart_opts: uart_opts,
         fc_map: fc_map,
+        unit_fc_maps: unit_fc_maps,
         read_registers: read_registers,
         read_callback: Keyword.get(params, :read_callback),
         write_callback: Keyword.get(params, :write_callback),
@@ -139,8 +144,7 @@ defmodule Modbuv.Rtu.Slave do
 
   def handle_call({:request, frame}, _from, state) do
     result =
-      with {_slave, {fc, _direction, _width}, _address, _argument} <- frame,
-           {:ok, entry} <- FcMap.lookup(state.fc_map, fc) do
+      with {:ok, entry} <- lookup_entry(state, frame) do
         state.model_pid |> Shared.apply(frame, region(entry)) |> unwrap()
       else
         _ -> {:error, :efun}
@@ -181,7 +185,9 @@ defmodule Modbuv.Rtu.Slave do
       {:ok, new_fc_map} ->
         configure_result =
           if state.status == :open and is_pid(state.uart_pid) and Process.alive?(state.uart_pid) do
-            state.transport.configure(state.uart_pid, framing: {Framer, fc_map: new_fc_map})
+            state.transport.configure(state.uart_pid,
+              framing: {Framer, fc_map: new_fc_map, unit_fc_maps: state.unit_fc_maps}
+            )
           else
             :ok
           end
@@ -253,7 +259,15 @@ defmodule Modbuv.Rtu.Slave do
   defp handle_frame(raw, state) do
     started = System.monotonic_time()
 
-    case Rtu.parse_req(raw, state.fc_map) do
+    unit =
+      case raw do
+        <<unit, _::binary>> -> unit
+        <<>> -> nil
+      end
+
+    fc_map = FcMap.for_unit(state.fc_map, state.unit_fc_maps, unit)
+
+    case Rtu.parse_req(raw, fc_map) do
       {:ok, {0, {fc, :w, _width}, address, _argument} = frame} ->
         handle_broadcast_write(frame, fc, address, started, state)
 
@@ -269,7 +283,7 @@ defmodule Modbuv.Rtu.Slave do
             quantity: frame_quantity(frame)
           }
 
-          case FcMap.lookup(state.fc_map, fc) do
+          case FcMap.lookup(fc_map, fc) do
             {:ok, entry} ->
               result = execute_frame(frame, region(entry), state)
 
@@ -307,7 +321,15 @@ defmodule Modbuv.Rtu.Slave do
     case FcMap.lookup(state.fc_map, fc) do
       {:ok, entry} ->
         region = region(entry)
-        units = state.model_pid |> Shared.state() |> Map.keys() |> Enum.filter(&(&1 in 1..247))
+
+        units =
+          state.model_pid
+          |> Shared.state()
+          |> Map.keys()
+          |> Enum.filter(fn unit ->
+            unit_map = FcMap.for_unit(state.fc_map, state.unit_fc_maps, unit)
+            unit in 1..247 and FcMap.lookup(unit_map, fc) == {:ok, entry}
+          end)
 
         result =
           Enum.reduce(units, :ok, fn unit, result ->
@@ -398,10 +420,11 @@ defmodule Modbuv.Rtu.Slave do
   defp region({:r, _width, region}), do: region
   defp region({:w, _width, region, _mode}), do: region
 
-  defp lookup_entry(fc_map, {_slave, {fc, _direction, _width}, _address, _argument}),
-    do: FcMap.lookup(fc_map, fc)
+  defp lookup_entry(state, {unit, {fc, _direction, _width}, _address, _argument}) do
+    state.fc_map |> FcMap.for_unit(state.unit_fc_maps, unit) |> FcMap.lookup(fc)
+  end
 
-  defp lookup_entry(_fc_map, _frame), do: :error
+  defp lookup_entry(_state, _frame), do: :error
 
   defp validate_entry!(entry, {_slave, {_fc, direction, width}, _address, _argument}) do
     validate_entry!(entry, direction, width)

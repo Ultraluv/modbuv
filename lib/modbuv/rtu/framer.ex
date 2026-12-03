@@ -9,11 +9,15 @@ defmodule Modbuv.Rtu.Framer do
 
   alias Modbuv.{CRC, FcMap}
 
-  defstruct buffer: <<>>, fc_map: %{}
+  defstruct buffer: <<>>, fc_map: %{}, unit_fc_maps: %{}
 
   @impl true
   def init(args) do
-    {:ok, %__MODULE__{fc_map: Keyword.get(args, :fc_map, FcMap.default())}}
+    {:ok,
+     %__MODULE__{
+       fc_map: Keyword.get(args, :fc_map, FcMap.default()),
+       unit_fc_maps: Keyword.get(args, :unit_fc_maps, %{})
+     }}
   end
 
   @impl true
@@ -21,7 +25,7 @@ defmodule Modbuv.Rtu.Framer do
 
   @impl true
   def remove_framing(data, state) do
-    {emitted, buffer} = scan(state.buffer <> data, state.fc_map, [])
+    {emitted, buffer} = scan(state.buffer <> data, state, [])
     new_state = %{state | buffer: buffer}
 
     case emitted do
@@ -32,29 +36,32 @@ defmodule Modbuv.Rtu.Framer do
 
   @impl true
   def frame_timeout(%__MODULE__{buffer: <<>>} = state) do
-    {:ok, [], %__MODULE__{fc_map: state.fc_map}}
+    {:ok, [], %{state | buffer: <<>>}}
   end
 
   def frame_timeout(state) do
-    {:ok, [{:partial, state.buffer}], %__MODULE__{fc_map: state.fc_map}}
+    {:ok, [{:partial, state.buffer}], %{state | buffer: <<>>}}
   end
 
   @impl true
   def flush(direction, %__MODULE__{} = state) when direction in [:receive, :both] do
-    %__MODULE__{fc_map: state.fc_map}
+    %{state | buffer: <<>>}
   end
 
   def flush(_direction, state), do: state
 
-  defp scan(<<>>, _fc_map, acc), do: {acc, <<>>}
+  defp scan(<<>>, _state, acc), do: {acc, <<>>}
 
-  defp scan(<<_slave, fc, _::binary>> = buffer, fc_map, acc)
+  defp scan(<<_unit, fc, _::binary>> = buffer, state, acc)
        when fc == 0 or fc >= 128 do
-    scan(drop_one(buffer), fc_map, acc)
+    scan(drop_one(buffer), state, acc)
   end
 
-  defp scan(<<_slave, fc, _::binary>> = buffer, fc_map, acc) do
-    case frame_length(fc, buffer, fc_map) do
+  defp scan(<<unit, fc, _::binary>> = buffer, state, acc) do
+    unit_map = FcMap.for_unit(state.fc_map, state.unit_fc_maps, unit)
+    entry = Map.get(unit_map, fc, Map.get(state.fc_map, fc))
+
+    case frame_length(fc, buffer, entry) do
       {:ok, length} ->
         if byte_size(buffer) < length do
           {acc, buffer}
@@ -63,14 +70,14 @@ defmodule Modbuv.Rtu.Framer do
           rest = binary_part(buffer, length, byte_size(buffer) - length)
 
           if crc_ok?(candidate) do
-            scan(rest, fc_map, [candidate | acc])
+            scan(rest, state, [candidate | acc])
           else
             acc =
-              if registered?(fc_map, fc),
+              if Map.has_key?(unit_map, fc),
                 do: [{:error, :ecrc, candidate} | acc],
                 else: acc
 
-            scan(drop_one(buffer), fc_map, acc)
+            scan(drop_one(buffer), state, acc)
           end
         end
 
@@ -78,48 +85,24 @@ defmodule Modbuv.Rtu.Framer do
         {acc, buffer}
 
       :error ->
-        scan(drop_one(buffer), fc_map, acc)
+        scan(drop_one(buffer), state, acc)
     end
   end
 
-  defp scan(buffer, _fc_map, acc), do: {acc, buffer}
+  defp scan(buffer, _state, acc), do: {acc, buffer}
 
-  defp frame_length(fc, buffer, fc_map) do
-    case FcMap.lookup(fc_map, fc) do
-      {:ok, {:r, _width, _region}} ->
-        {:ok, 8}
+  defp frame_length(_fc, buffer, {:w, _width, _region, :multi}),
+    do: multi_write_length(buffer)
 
-      {:ok, {:w, _width, _region, :single}} ->
-        {:ok, 8}
+  defp frame_length(fc, buffer, nil) when fc in [15, 16], do: multi_write_length(buffer)
+  defp frame_length(_fc, _buffer, _entry), do: {:ok, 8}
 
-      {:ok, {:w, _width, _region, :multi}} ->
-        if byte_size(buffer) >= 7 do
-          <<_slave, _fc, _address::16, _count::16, byte_count, _::binary>> = buffer
-          total = 9 + byte_count
-
-          if total <= 256,
-            do: {:ok, total},
-            else: :error
-        else
-          :more
-        end
-
-      :error when fc in [15, 16] ->
-        if byte_size(buffer) >= 7 do
-          <<_slave, _fc, _address::16, _count::16, byte_count, _::binary>> = buffer
-          total = 9 + byte_count
-
-          if total <= 256,
-            do: {:ok, total},
-            else: :error
-        else
-          :more
-        end
-
-      :error ->
-        {:ok, 8}
-    end
+  defp multi_write_length(<<_unit, _fc, _address::16, _count::16, byte_count, _::binary>>) do
+    total = 9 + byte_count
+    if total <= 256, do: {:ok, total}, else: :error
   end
+
+  defp multi_write_length(_buffer), do: :more
 
   defp crc_ok?(candidate) when byte_size(candidate) >= 4 do
     size = byte_size(candidate) - 2
@@ -129,8 +112,6 @@ defmodule Modbuv.Rtu.Framer do
   end
 
   defp crc_ok?(_candidate), do: false
-
-  defp registered?(fc_map, fc), do: match?({:ok, _entry}, FcMap.lookup(fc_map, fc))
 
   defp drop_one(<<_byte, rest::binary>>), do: rest
   defp drop_one(<<>>), do: <<>>

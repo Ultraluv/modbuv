@@ -120,21 +120,64 @@ defmodule Modbuv.RequestCallbacksTest do
     end
   end
 
-  test "RTU broadcasts dispatch to every configured unit even when a callback fails" do
+  for transport <- [:tcp, :rtu] do
+    @tag transport: transport
+    test "#{transport} selects the function-code map by unit before parsing", %{
+      transport: transport
+    } do
+      owner = self()
+
+      request =
+        start_transport(transport,
+          model: Map.put(@model, 3, %{}),
+          unit_fc_maps: %{1 => %{65 => {:r, :reg, :hr}}, 2 => %{65 => {:w, :reg, :ir, :multi}}},
+          read_callback: fn
+            %{address: 10} -> {:error, :illegal_function}
+            %{unit_id: unit, region: :hr} -> {:ok, [unit]}
+          end,
+          write_callback: fn
+            %{address: 10} ->
+              {:error, :efun}
+
+            request ->
+              send(owner, {:unit_write, request})
+              :ok
+          end
+        )
+
+      assert {:ok, [1]} = request.({1, {65, :r, :reg}, 0, 1})
+      assert :ok = request.({2, {65, :w, :reg}, 0, [7, 8]})
+      assert_receive {:unit_write, %{unit_id: 2, function_code: 65, region: :ir, values: [7, 8]}}
+
+      assert {:error, :efun} = request.({1, {3, :r, :reg}, 0, 1})
+      assert {:error, :efun} = request.({1, {65, :r, :reg}, 10, 1})
+      assert {:error, :efun} = request.({2, {65, :w, :reg}, 10, [7, 8]})
+      assert {:ok, [3]} = request.({3, {3, :r, :reg}, 0, 1})
+      refute_received {:unit_write, _}
+    end
+  end
+
+  test "RTU broadcasts dispatch only to units with matching entries, even if a callback fails" do
     owner = self()
 
     request =
       start_transport(:rtu,
-        write_callback: fn %{unit_id: unit, region: :ir, values: [7, 8]} ->
-          send(owner, {:broadcast, unit})
+        model: Map.merge(@model, %{3 => %{}, 4 => %{}, 5 => %{}}),
+        unit_fc_maps: %{
+          3 => %{66 => {:r, :reg, :ir}},
+          4 => %{66 => {:w, :reg, :hr, :multi}},
+          5 => %{}
+        },
+        write_callback: fn %{unit_id: unit, region: region, values: [7, 8]} ->
+          send(owner, {:broadcast, unit, region})
           if unit == 1, do: raise("write failed"), else: :ok
         end
       )
 
     assert :ok == request.({0, {66, :w, :reg}, 5, [7, 8]})
-    assert_receive {:broadcast, 1}
-    assert_receive {:broadcast, 2}
-    refute_received {:broadcast, _}
+    assert_receive {:broadcast, 1, :ir}
+    assert_receive {:broadcast, 2, :ir}
+    refute_receive {:broadcast, _, _}, 100
   end
 
   defp start_transport(:tcp, opts) do
@@ -160,7 +203,10 @@ defmodule Modbuv.RequestCallbacksTest do
 
   defp start_transport(:rtu, opts) do
     tty = "virtual:callbacks_#{System.unique_integer([:positive])}"
-    {:ok, _slave} = Slave.start_link([tty: tty, model: @model, fc_map: @fc_map] ++ opts)
+
+    {:ok, _slave} =
+      Slave.start_link(Keyword.merge([tty: tty, model: @model, fc_map: @fc_map], opts))
+
     {:ok, master} = Master.start_link(tty: tty, timeout: 2_000)
     &Master.request(master, &1)
   end

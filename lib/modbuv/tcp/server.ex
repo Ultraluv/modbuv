@@ -25,7 +25,7 @@ defmodule Modbuv.Tcp.Server do
 
   @type unknown_unit_policy :: :ignore | :gateway_target_failed_to_respond
 
-  @doc "Starts the TCP server GenServer. `params` must include `:model` and may include `:port`, `:bind_ip`, `:timeout`, `:idle_timeout` (default `:infinity`), `:active`, `:fc_map`, `:fc_map_mode` (`:merge` or `:replace`), `:read_registers`, `:read_callback`, `:write_callback`, `:unknown_unit` (`:ignore` or `:gateway_target_failed_to_respond`), and `:sup_opts`."
+  @doc "Starts the TCP server GenServer. `params` must include `:model` and may include `:port`, `:bind_ip`, `:timeout`, `:idle_timeout` (default `:infinity`), `:active`, `:fc_map`, `:unit_fc_maps`, `:fc_map_mode` (`:merge` or `:replace`), `:read_registers`, `:read_callback`, `:write_callback`, `:unknown_unit` (`:ignore` or `:gateway_target_failed_to_respond`), and `:sup_opts`."
   @spec start_link(keyword(), keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(params, gen_opts \\ []) do
     GenServer.start_link(__MODULE__, {params, self()}, gen_opts)
@@ -38,9 +38,7 @@ defmodule Modbuv.Tcp.Server do
   @doc "Reads or writes the server's local DB using a frame tuple. Validates the frame against the fc_map and returns the result or `{:error, :efun}` for unknown function codes."
   @spec update(pid(), tuple()) :: term()
   def update(pid, frame) do
-    fc_map = GenServer.call(pid, :get_fc_map)
-
-    case lookup_entry(fc_map, frame) do
+    case GenServer.call(pid, {:lookup_entry, frame}) do
       {:ok, entry} ->
         validate_entry!(entry, frame)
         GenServer.call(pid, {:update, frame})
@@ -85,6 +83,8 @@ defmodule Modbuv.Tcp.Server do
     started = System.monotonic_time()
 
     with {:ok, fc_map} <- FcMap.build(raw_fc_map, fc_map_mode),
+         {:ok, unit_fc_maps} <-
+           FcMap.build_unit_maps(Keyword.get(params, :unit_fc_maps, %{}), 0..255),
          :ok <- RequestCallbacks.validate(params),
          :ok <- validate_unknown_unit(unknown_unit),
          {:ok, listen_opts, resolved_ip} <- build_listen_opts(bind_ip),
@@ -104,6 +104,7 @@ defmodule Modbuv.Tcp.Server do
         read_callback: Keyword.get(params, :read_callback),
         write_callback: Keyword.get(params, :write_callback),
         unknown_unit: unknown_unit,
+        unit_fc_maps: unit_fc_maps,
         fc_map_table: fc_map_table
       }
 
@@ -121,6 +122,7 @@ defmodule Modbuv.Tcp.Server do
         model_pid: model_pid,
         parent_pid: parent_pid,
         fc_map: fc_map,
+        unit_fc_maps: unit_fc_maps,
         fc_map_table: fc_map_table,
         timeout: timeout,
         idle_timeout: idle_timeout,
@@ -139,8 +141,7 @@ defmodule Modbuv.Tcp.Server do
   @impl true
   def handle_call({:update, frame}, _from, state) do
     result =
-      with {_unit, {fc, _direction, _width}, _address, _argument} <- frame,
-           {:ok, entry} <- FcMap.lookup(state.fc_map, fc) do
+      with {:ok, entry} <- lookup_entry(state, frame) do
         state.model_pid |> Shared.apply(frame, region(entry)) |> unwrap()
       else
         _ -> {:error, :efun}
@@ -165,6 +166,10 @@ defmodule Modbuv.Tcp.Server do
     )
 
     {:reply, result, state}
+  end
+
+  def handle_call({:lookup_entry, frame}, _from, state) do
+    {:reply, lookup_entry(state, frame), state}
   end
 
   def handle_call(:get_fc_map, _from, state) do
@@ -228,10 +233,11 @@ defmodule Modbuv.Tcp.Server do
   defp region({:r, _width, region}), do: region
   defp region({:w, _width, region, _mode}), do: region
 
-  defp lookup_entry(fc_map, {_unit, {fc, _direction, _width}, _address, _argument}),
-    do: FcMap.lookup(fc_map, fc)
+  defp lookup_entry(state, {unit, {fc, _direction, _width}, _address, _argument}) do
+    state.fc_map |> FcMap.for_unit(state.unit_fc_maps, unit) |> FcMap.lookup(fc)
+  end
 
-  defp lookup_entry(_fc_map, _frame), do: :error
+  defp lookup_entry(_state, _frame), do: :error
 
   defp validate_entry!(entry, {_unit, {_fc, direction, width}, _address, _argument}) do
     validate_entry!(entry, direction, width)

@@ -14,11 +14,16 @@ fc_map =
     67 => {:r, :reg, :ir}
   })
 
+unit_fc_maps = %{
+  2 => %{65 => {:r, :reg, :hr}},
+  3 => %{65 => {:w, :reg, :ir, :multi}}
+}
+
 read_reg_frame = {1, {3, :r, :reg}, 0, 2}
 read_bit_frame = {1, {1, :r, :bit}, 0, 10}
 write_single_frame = {1, {6, :w, :reg}, 0, 42}
 write_multi_frame = {1, {16, :w, :reg}, 0, [1, 2]}
-{:ok, framer_state} = Framer.init(fc_map: fc_map)
+{:ok, framer_state} = Framer.init(fc_map: fc_map, unit_fc_maps: unit_fc_maps)
 
 decoders = [
   {:crc, &CRC.crc/1},
@@ -55,10 +60,12 @@ callback_frames = [
   {{1, {15, :w, :bit}, 0, [0, 1]}, :c},
   {{1, {65, :w, :bit}, 0, 1}, :i},
   {{1, {6, :w, :reg}, 0, 42}, :hr},
-  {{1, {66, :w, :reg}, 0, [1, 2]}, :ir}
+  {{1, {66, :w, :reg}, 0, [1, 2]}, :ir},
+  {{2, {65, :r, :reg}, 0, 2}, :hr},
+  {{3, {65, :w, :reg}, 0, [1, 2]}, :ir}
 ]
 
-{:ok, model_pid} = Modbuv.Model.Shared.start_link(%{1 => %{}})
+{:ok, model_pid} = Modbuv.Model.Shared.start_link(%{1 => %{}, 2 => %{}, 3 => %{}})
 
 for i <- 1..iters do
   len = :rand.uniform(128) - 1
@@ -92,12 +99,14 @@ for i <- 1..iters do
   {prefix, <<byte, suffix::binary>>} = :erlang.split_binary(body, offset)
   mutated = <<fc, prefix::binary, Bitwise.bxor(byte, :rand.uniform(255)), suffix::binary>>
 
+  unit_map = FcMap.for_unit(fc_map, unit_fc_maps, unit)
+
   for pdu <- [<<fc, body::binary>>, mutated] do
-    _ = Codec.parse_request(unit, pdu, fc_map)
+    _ = Codec.parse_request(unit, pdu, unit_map)
     payload = <<unit, pdu::binary>>
-    _ = Tcp.parse_req(with_mbap_prefix.(payload), fc_map)
+    _ = Tcp.parse_req(with_mbap_prefix.(payload), unit_map)
     rtu = with_valid_crc.(payload)
-    _ = Rtu.parse_req(rtu, fc_map)
+    _ = Rtu.parse_req(rtu, unit_map)
     _ = Framer.remove_framing(rtu, framer_state)
   end
 

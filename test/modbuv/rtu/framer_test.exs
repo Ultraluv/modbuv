@@ -20,6 +20,21 @@ defmodule Modbuv.Rtu.FramerTest do
     assert {:ok, [^adu, ^adu2], _} = Framer.remove_framing(adu <> adu2, state())
   end
 
+  test "frames differing layouts of the same function code across units" do
+    {:ok, state} =
+      Framer.init(
+        fc_map: %{65 => {:w, :reg, :hr, :multi}},
+        unit_fc_maps: %{1 => %{65 => {:r, :reg, :hr}}, 2 => %{}}
+      )
+
+    read = Rtu.pack_req({1, {65, :r, :reg}, 0, 1})
+    disabled_write = Rtu.pack_req({2, {65, :w, :reg}, 0, [1, 2]})
+    <<start::binary-size(7), rest::binary>> = disabled_write
+
+    assert {:ok, [^read], state} = Framer.remove_framing(read <> start, state)
+    assert {:ok, [^disabled_write, ^read], _} = Framer.remove_framing(rest <> read, state)
+  end
+
   test "reports a CRC failure for a registered fc" do
     adu = Rtu.pack_req({1, {3, :r, :reg}, 0, 1})
     <<head::binary-size(6), _::binary>> = adu

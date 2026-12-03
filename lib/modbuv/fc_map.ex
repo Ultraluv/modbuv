@@ -68,6 +68,25 @@ defmodule Modbuv.FcMap do
     {:error, {:invalid_fc_map_mode, mode}}
   end
 
+  @doc false
+  def build_unit_maps(unit_maps, unit_range) when is_map(unit_maps) do
+    Enum.reduce_while(unit_maps, {:ok, %{}}, fn {unit, entries}, {:ok, acc} ->
+      if unit in unit_range do
+        case build(entries, :replace) do
+          {:ok, map} -> {:cont, {:ok, Map.put(acc, unit, map)}}
+          {:error, reason} -> {:halt, {:error, {:invalid_unit_fc_map, unit, reason}}}
+        end
+      else
+        {:halt, {:error, {:invalid_unit_fc_map_unit, unit}}}
+      end
+    end)
+  end
+
+  def build_unit_maps(unit_maps, _unit_range), do: {:error, {:invalid_unit_fc_maps, unit_maps}}
+
+  @doc false
+  def for_unit(fc_map, unit_fc_maps, unit), do: Map.get(unit_fc_maps, unit, fc_map)
+
   @spec lookup(map(), integer()) :: {:ok, tuple()} | :error
   def lookup(map, fc), do: Map.fetch(map, fc)
 

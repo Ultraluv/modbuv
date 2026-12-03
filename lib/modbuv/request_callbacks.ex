@@ -65,7 +65,7 @@ defmodule Modbuv.RequestCallbacks do
        when is_function(callback, 1) and region in [:hr, :ir] do
     case invoke_read(callback, request, :reg) do
       :default -> {:error, :edevice}
-      {:error, :einval} -> {:error, :edevice}
+      {:error, reason} when reason in [:efun, :einval] -> {:error, :edevice}
       result -> result
     end
   end
@@ -105,6 +105,8 @@ defmodule Modbuv.RequestCallbacks do
         {:error, :edevice}
     end
   end
+
+  defp normalize_error(reason) when reason in [:illegal_function, :efun], do: {:error, :efun}
 
   defp normalize_error(reason) when reason in [:illegal_data_address, :eaddr],
     do: {:error, :eaddr}

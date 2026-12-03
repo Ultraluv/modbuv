@@ -223,6 +223,34 @@ Slave.stop(slave)
 
 ---
 
+### Per-unit function-code maps
+
+TCP servers and RTU slaves accept the startup option `:unit_fc_maps`.
+Each entry is a complete function-code map for one unit. Units absent from
+`:unit_fc_maps` use the server-level `:fc_map`. An empty map disables all
+function codes for that unit. Include each served unit in `:model`.
+
+```elixir
+model: %{
+  1 => %{{:hr, 0} => 10, {:hr, 1} => 20},
+  2 => %{{:hr, 0} => 0, {:hr, 1} => 0}
+},
+unit_fc_maps: %{
+  1 => %{65 => {:r, :reg, :hr}},
+  2 => %{65 => {:w, :reg, :hr, :multi}}
+}
+```
+
+Here FC65 reads holding registers on unit 1 and writes multiple holding
+registers on unit 2. TCP selects the map before decoding the request.
+RTU selects it for framing and decoding. For an RTU function code disabled
+on a unit, the server-level map can supply the frame layout so the slave
+can decode the frame boundary and return exception 01.
+
+`set_fc_map/3` updates the server-level map. RTU broadcast writes use that
+map for unit 0 and reach only units whose effective entry exactly matches
+the broadcast entry. The broadcast stays silent on the bus.
+
 ### Synchronous read and write callbacks
 
 Both `Tcp.Server.start_link/1` and `Rtu.Slave.start_link/1` accept
@@ -286,16 +314,16 @@ to discrete inputs.
   model for that request. A callback-handled operation uses the callback's
   backend alone. Include each served unit ID in `model`, using an empty
   unit map if all its addresses are handled by callbacks.
-- **Errors** return `{:error, :illegal_data_address}`,
+- **Errors** return `{:error, :illegal_function}`, `{:error, :illegal_data_address}`,
   `{:error, :illegal_data_value}`, or `{:error, :server_device_failure}`
-  for Modbus exceptions 02, 03, and 04. Raised exceptions and invalid
+  for Modbus exceptions 01, 02, 03, and 04. Raised exceptions and invalid
   callback results produce exception 04.
 
 The existing `:read_registers` option is used when `:read_callback` is
 omitted. Local DB APIs such as `Server.update/2`, `Slave.request/2`, and
 `put_registers/5` access the local model directly. TCP callbacks can run
 concurrently across connections. An RTU broadcast calls the write callback
-once per configured unit in 1 through 247 and sends no response.
+once per eligible unit in 1 through 247 and sends no response.
 
 ---
 

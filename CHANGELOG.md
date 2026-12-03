@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added per-unit function-code maps for TCP request decoding and RTU framing and decoding.
+- Synchronous read and write callbacks can return `:illegal_function` to send Modbus exception 01.
 - Apply read quantity limits by mapped region on TCP and RTU, including custom function codes.
 
 ## 0.1.13 - 2026-12-03

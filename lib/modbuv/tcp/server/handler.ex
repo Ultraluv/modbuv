@@ -28,6 +28,7 @@ defmodule Modbuv.Tcp.Server.Handler do
       parent_pid: opts.parent_pid,
       fc_map: Map.get(opts, :fc_map),
       fc_map_table: Map.get(opts, :fc_map_table),
+      unit_fc_maps: Map.get(opts, :unit_fc_maps, %{}),
       timeout: Map.get(opts, :timeout, :infinity),
       read_registers: Map.get(opts, :read_registers),
       read_callback: Map.get(opts, :read_callback),
@@ -74,7 +75,7 @@ defmodule Modbuv.Tcp.Server.Handler do
     started = System.monotonic_time()
     <<transid::16, _::binary>> = adu
     unit = :binary.at(adu, 6)
-    fc_map = current_fc_map(state)
+    fc_map = FcMap.for_unit(current_fc_map(state), state.unit_fc_maps, unit)
 
     if known_slave?(state.model_pid, unit) do
       case Tcp.parse_req(adu, fc_map) do
