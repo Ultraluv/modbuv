@@ -131,4 +131,16 @@ defmodule Modbuv.TcpClientTest do
     :gen_tcp.close(listen)
     Client.stop(c)
   end
+
+  test "calling connect/1 when already connected is idempotent and does not leak socket" do
+    {s, port} = server()
+    c = client(port)
+    first_socket = Client.state(c).socket
+
+    assert :ok = Client.connect(c)
+    assert Client.state(c).socket == first_socket
+
+    Client.stop(c)
+    Server.stop(s)
+  end
 end

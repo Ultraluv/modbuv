@@ -59,10 +59,18 @@ defmodule Modbuv.Rtu.Slave do
   @spec raw_write(pid(), binary()) :: :ok
   def raw_write(pid, data), do: GenServer.call(pid, {:raw_write, data})
 
-  @doc "Updates the slave's function code mapping at runtime and updates the UART framer."
-  @spec set_fc_map(pid(), map()) :: :ok
-  def set_fc_map(pid, overrides) when is_map(overrides) do
-    GenServer.call(pid, {:set_fc_map, overrides})
+  @doc "Atomically writes a contiguous block of 16-bit registers (`:hr` or `:ir`) directly into the slave's local model, independent of `fc_map`."
+  @spec put_registers(pid(), 0..255, :hr | :ir, 0..65535, [0..65535]) ::
+          :ok | {:error, :einval | :eaddr}
+  def put_registers(pid, unit, region, start_address, values) do
+    GenServer.call(pid, {:put_registers, unit, region, start_address, values})
+  end
+
+  @doc "Updates the slave's function code mapping at runtime and updates the UART framer. Accepts `mode: :merge | :replace` (default `:merge`)."
+  @spec set_fc_map(pid(), map(), keyword()) :: :ok | {:error, term()}
+  def set_fc_map(pid, overrides, opts \\ []) when is_map(overrides) and is_list(opts) do
+    mode = Keyword.get(opts, :mode, :merge)
+    GenServer.call(pid, {:set_fc_map, overrides, mode})
   end
 
   @impl true
@@ -73,43 +81,50 @@ defmodule Modbuv.Rtu.Slave do
     timeout = Keyword.get(params, :timeout, 5_000)
     default_uart_opts = [speed: 115_200, rx_framing_timeout: timeout]
     uart_opts = Keyword.merge(default_uart_opts, Keyword.get(params, :uart_opts, []))
+    fc_map_mode = Keyword.get(params, :fc_map_mode, :merge)
+    raw_fc_map = Keyword.get(params, :fc_map, %{})
 
-    fc_map = FcMap.merge(Keyword.get(params, :fc_map, %{}))
-    parent_pid = if active, do: parent_pid
+    case FcMap.build(raw_fc_map, fc_map_mode) do
+      {:ok, fc_map} ->
+        parent_pid = if active, do: parent_pid
 
-    transport = Transport.resolve_transport(params, tty)
-    {:ok, model_pid} = Shared.start_link(model)
-    {:ok, uart_pid} = transport.start_link()
+        transport = Transport.resolve_transport(params, tty)
+        {:ok, model_pid} = Shared.start_link(model)
+        {:ok, uart_pid} = transport.start_link()
 
-    started = System.monotonic_time()
+        started = System.monotonic_time()
 
-    open_result =
-      transport.open(
-        uart_pid,
-        tty,
-        [framing: {Framer, fc_map: fc_map}, active: true] ++ uart_opts
-      )
+        open_result =
+          transport.open(
+            uart_pid,
+            tty,
+            [framing: {Framer, fc_map: fc_map}, active: true] ++ uart_opts
+          )
 
-    Telemetry.serial_open_stop(:slave, tty, started, open_result)
+        Telemetry.serial_open_stop(:slave, tty, started, open_result)
 
-    status =
-      case open_result do
-        :ok -> :open
-        {:error, _reason} -> :closed
-      end
+        status =
+          case open_result do
+            :ok -> :open
+            {:error, _reason} -> :closed
+          end
 
-    state = %__MODULE__{
-      model_pid: model_pid,
-      parent_pid: parent_pid,
-      tty: tty,
-      uart_pid: uart_pid,
-      transport: transport,
-      uart_opts: uart_opts,
-      fc_map: fc_map,
-      status: status
-    }
+        state = %__MODULE__{
+          model_pid: model_pid,
+          parent_pid: parent_pid,
+          tty: tty,
+          uart_pid: uart_pid,
+          transport: transport,
+          uart_opts: uart_opts,
+          fc_map: fc_map,
+          status: status
+        }
 
-    {:ok, state}
+        {:ok, state}
+
+      {:error, reason} ->
+        {:stop, reason}
+    end
   end
 
   @impl true
@@ -127,6 +142,24 @@ defmodule Modbuv.Rtu.Slave do
     {:reply, result, state}
   end
 
+  def handle_call({:put_registers, unit, region, start_address, values}, _from, state) do
+    started = System.monotonic_time()
+    result = Shared.put_registers(state.model_pid, unit, region, start_address, values)
+
+    Telemetry.put_registers_stop(
+      :rtu,
+      :slave,
+      unit,
+      region,
+      start_address,
+      values,
+      started,
+      result
+    )
+
+    {:reply, result, state}
+  end
+
   def handle_call(:get_db, _from, state) do
     {:reply, Shared.state(state.model_pid), state}
   end
@@ -136,14 +169,18 @@ defmodule Modbuv.Rtu.Slave do
     {:reply, :ok, state}
   end
 
-  def handle_call({:set_fc_map, overrides}, _from, state) do
-    new_fc_map = FcMap.merge(state.fc_map, overrides)
+  def handle_call({:set_fc_map, overrides, mode}, _from, state) do
+    case FcMap.build(overrides, mode, state.fc_map) do
+      {:ok, new_fc_map} ->
+        if state.status == :open and is_pid(state.uart_pid) and Process.alive?(state.uart_pid) do
+          state.transport.configure(state.uart_pid, framing: {Framer, fc_map: new_fc_map})
+        end
 
-    if state.status == :open and is_pid(state.uart_pid) and Process.alive?(state.uart_pid) do
-      state.transport.configure(state.uart_pid, framing: {Framer, fc_map: new_fc_map})
+        {:reply, :ok, %{state | fc_map: new_fc_map}}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
     end
-
-    {:reply, :ok, %{state | fc_map: new_fc_map}}
   end
 
   @impl true

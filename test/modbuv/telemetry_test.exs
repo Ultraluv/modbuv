@@ -640,4 +640,166 @@ defmodule Modbuv.TelemetryTest do
 
     Master.stop(master)
   end
+
+  test "TCP server listen, read-only whitelist requests, and put_registers emit telemetry" do
+    Process.flag(:trap_exit, true)
+
+    attach([
+      [:modbuv, :server, :listen, :stop],
+      [:modbuv, :server, :request, :stop],
+      [:modbuv, :model, :put_registers, :stop]
+    ])
+
+    # 1. Invalid bind_ip emits server:listen:stop with error
+    assert {:error, {:invalid_bind_ip, "bad-ip"}} =
+             Server.start_link(port: 0, model: @model, bind_ip: "bad-ip")
+
+    assert_receive {:telemetry, [:modbuv, :server, :listen, :stop], meas,
+                    %{
+                      transport: :tcp,
+                      role: :server,
+                      bind_ip: "bad-ip",
+                      result: :error,
+                      reason: {:invalid_bind_ip, "bad-ip"}
+                    }},
+                   500
+
+    assert meas.duration >= 0
+
+    # 2. Successful bind with fc_map_mode: :replace emits server:listen:stop with :ok
+    model = %{1 => %{{:hr, 0} => 10, {:hr, 1} => 11, {:ir, 0} => 200}}
+
+    {:ok, s} =
+      Server.start_link(
+        port: 0,
+        bind_ip: {127, 0, 0, 1},
+        model: model,
+        fc_map_mode: :replace,
+        fc_map: %{3 => {:r, :reg, :hr}, 4 => {:r, :reg, :ir}}
+      )
+
+    port = :sys.get_state(s).port
+
+    assert_receive {:telemetry, [:modbuv, :server, :listen, :stop], _,
+                    %{
+                      transport: :tcp,
+                      role: :server,
+                      bind_ip: {127, 0, 0, 1},
+                      port: ^port,
+                      fc_map_mode: :replace,
+                      result: :ok,
+                      reason: nil
+                    }},
+                   500
+
+    # 3. put_registers emits model:put_registers:stop on both success and failure
+    assert :ok = Server.put_registers(s, 1, :ir, 0, [555])
+
+    assert_receive {:telemetry, [:modbuv, :model, :put_registers, :stop], put_meas,
+                    %{
+                      transport: :tcp,
+                      role: :server,
+                      unit: 1,
+                      region: :ir,
+                      start_address: 0,
+                      quantity: 1,
+                      result: :ok,
+                      reason: nil
+                    }},
+                   500
+
+    assert put_meas.quantity == 1
+
+    assert {:error, :eaddr} = Server.put_registers(s, 1, :ir, 99, [1])
+
+    assert_receive {:telemetry, [:modbuv, :model, :put_registers, :stop], _,
+                    %{
+                      transport: :tcp,
+                      role: :server,
+                      unit: 1,
+                      region: :ir,
+                      start_address: 99,
+                      quantity: 1,
+                      result: :error,
+                      reason: :eaddr
+                    }},
+                   500
+
+    # 4. Server request telemetry distinguishes :ok, :exception (:efun), and :exception (:eaddr)
+    c = client(port, connection_id: "srv-telem-client")
+
+    assert :ok = Client.request(c, {1, {4, :r, :reg}, 0, 1})
+    assert {:ok, [555]} = Client.confirmation(c)
+
+    assert_receive {:telemetry, [:modbuv, :server, :request, :stop], _,
+                    %{
+                      transport: :tcp,
+                      role: :server,
+                      slave: 1,
+                      fc: 4,
+                      start_address: 0,
+                      quantity: 1,
+                      transaction_id: 0,
+                      result: :ok,
+                      reason: nil,
+                      exception_code: nil
+                    }},
+                   500
+
+    assert :ok = Client.request(c, {1, {6, :w, :reg}, 0, 999})
+    assert {:error, :efun} = Client.confirmation(c)
+
+    assert_receive {:telemetry, [:modbuv, :server, :request, :stop], _,
+                    %{
+                      transport: :tcp,
+                      role: :server,
+                      slave: 1,
+                      fc: 6,
+                      transaction_id: 1,
+                      result: :exception,
+                      reason: :efun,
+                      exception_code: 1
+                    }},
+                   500
+
+    assert :ok = Client.request(c, {1, {3, :r, :reg}, 99, 1})
+    assert {:error, :eaddr} = Client.confirmation(c)
+
+    assert_receive {:telemetry, [:modbuv, :server, :request, :stop], _,
+                    %{
+                      transport: :tcp,
+                      role: :server,
+                      slave: 1,
+                      fc: 3,
+                      start_address: 99,
+                      quantity: 1,
+                      transaction_id: 2,
+                      result: :exception,
+                      reason: :eaddr,
+                      exception_code: 2
+                    }},
+                   500
+
+    # 5. RTU Slave put_registers also emits model:put_registers:stop
+    bus = "slave_put_telem_#{System.unique_integer([:positive])}"
+    {:ok, slave} = Slave.start_link(tty: "virtual:#{bus}", model: model)
+    assert :ok = Slave.put_registers(slave, 1, :hr, 0, [77, 88])
+
+    assert_receive {:telemetry, [:modbuv, :model, :put_registers, :stop], _,
+                    %{
+                      transport: :rtu,
+                      role: :slave,
+                      unit: 1,
+                      region: :hr,
+                      start_address: 0,
+                      quantity: 2,
+                      result: :ok,
+                      reason: nil
+                    }},
+                   500
+
+    Slave.stop(slave)
+    Client.stop(c)
+    Server.stop(s)
+  end
 end

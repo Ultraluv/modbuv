@@ -18,6 +18,14 @@ defmodule Modbuv.Model.Shared do
     Agent.get_and_update(pid, fn model -> Model.apply(model, frame, region) end)
   end
 
+  @spec put_registers(pid(), 0..255, :hr | :ir, 0..65535, [0..65535]) ::
+          :ok | {:error, :einval | :eaddr}
+  def put_registers(pid, unit, region, start_address, values) do
+    Agent.get_and_update(pid, fn model ->
+      Model.put_registers(model, unit, region, start_address, values)
+    end)
+  end
+
   @spec stop(pid()) :: :ok
   def stop(pid), do: Agent.stop(pid)
 end

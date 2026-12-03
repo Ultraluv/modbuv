@@ -154,4 +154,143 @@ defmodule Modbuv.TcpServerTest do
     :gen_tcp.close(sock)
     Server.stop(pid)
   end
+
+  test "binds to specific bind_ip and rejects connections on other local addresses" do
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid, port} = start_server(bind_ip: {127, 0, 0, 2})
+    assert :sys.get_state(pid).bind_ip == {127, 0, 0, 2}
+
+    # Connection to 127.0.0.2 succeeds
+    {:ok, client} =
+      Modbuv.Tcp.Client.start_link(ip: {127, 0, 0, 2}, tcp_port: port, timeout: 1_000)
+
+    assert :ok = Modbuv.Tcp.Client.connect(client)
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 0, 2})
+    assert {:ok, [10, 11]} = Modbuv.Tcp.Client.confirmation(client)
+    Modbuv.Tcp.Client.stop(client)
+
+    # Connection to 127.0.0.1 on the same port is refused
+    assert {:error, :econnrefused} =
+             :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 200)
+
+    Server.stop(pid)
+
+    # String IP and 0.0.0.0 are accepted
+    {:ok, pid_str, _} = start_server(bind_ip: "127.0.0.1")
+    assert :sys.get_state(pid_str).bind_ip == {127, 0, 0, 1}
+    Server.stop(pid_str)
+
+    {:ok, pid_any, _} = start_server(bind_ip: {0, 0, 0, 0})
+    assert :sys.get_state(pid_any).bind_ip == {0, 0, 0, 0}
+    Server.stop(pid_any)
+
+    # Invalid IP format returns explicit error
+    assert {:error, {:invalid_bind_ip, "not-an-ip"}} =
+             Server.start_link(port: 0, model: @model, bind_ip: "not-an-ip")
+
+    assert {:error, {:invalid_bind_ip, {999, 0, 0, 1}}} =
+             Server.start_link(port: 0, model: @model, bind_ip: {999, 0, 0, 1})
+
+    # Unavailable local IP returns OS bind failure reason
+    assert {:error, :eaddrnotavail} =
+             Server.start_link(port: 0, model: @model, bind_ip: {192, 0, 2, 1})
+  end
+
+  test "fc_map_mode: :replace enforces read-only FC03/FC04 whitelist while preserving :eaddr and local put_registers" do
+    model = %{
+      1 => %{
+        {:hr, 0} => 10,
+        {:hr, 1} => 11,
+        {:ir, 0} => 200,
+        {:ir, 1} => 201
+      }
+    }
+
+    {:ok, pid, port} =
+      start_server(
+        model: model,
+        fc_map_mode: :replace,
+        fc_map: %{
+          3 => {:r, :reg, :hr},
+          4 => {:r, :reg, :ir}
+        }
+      )
+
+    {:ok, client} =
+      Modbuv.Tcp.Client.start_link(ip: {127, 0, 0, 1}, tcp_port: port, timeout: 1_000)
+
+    assert :ok = Modbuv.Tcp.Client.connect(client)
+
+    # FC03 and FC04 read normally
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 0, 2})
+    assert {:ok, [10, 11]} = Modbuv.Tcp.Client.confirmation(client)
+
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {4, :r, :reg}, 0, 2})
+    assert {:ok, [200, 201]} = Modbuv.Tcp.Client.confirmation(client)
+
+    # FC06 and FC16 return Modbus exception 0x01 (:efun) and do not mutate registers
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {6, :w, :reg}, 0, 999})
+    assert {:error, :efun} = Modbuv.Tcp.Client.confirmation(client)
+
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {16, :w, :reg}, 0, [888, 999]})
+    assert {:error, :efun} = Modbuv.Tcp.Client.confirmation(client)
+
+    # Unmapped register on allowed FC03/FC04 returns 0x02 (:eaddr), distinct from :efun
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 99, 1})
+    assert {:error, :eaddr} = Modbuv.Tcp.Client.confirmation(client)
+
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {4, :r, :reg}, 99, 1})
+    assert {:error, :eaddr} = Modbuv.Tcp.Client.confirmation(client)
+
+    # Verify register values remained unchanged after rejected writes
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 0, 2})
+    assert {:ok, [10, 11]} = Modbuv.Tcp.Client.confirmation(client)
+
+    # Server.update/2 still enforces fc_map
+    assert {:error, :efun} = Server.update(pid, {1, {6, :w, :reg}, 0, 555})
+
+    # Server.put_registers/5 atomically updates :hr and :ir without needing write FCs in fc_map
+    assert :ok = Server.put_registers(pid, 1, :hr, 0, [111, 222])
+    assert :ok = Server.put_registers(pid, 1, :ir, 0, [333, 444])
+    assert {:error, :eaddr} = Server.put_registers(pid, 1, :hr, 1, [777, 888])
+    assert {:error, :einval} = Server.put_registers(pid, 1, :c, 0, [1])
+
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 0, 2})
+    assert {:ok, [111, 222]} = Modbuv.Tcp.Client.confirmation(client)
+
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {4, :r, :reg}, 0, 2})
+    assert {:ok, [333, 444]} = Modbuv.Tcp.Client.confirmation(client)
+
+    Modbuv.Tcp.Client.stop(client)
+    Server.stop(pid)
+  end
+
+  test "fc_map_mode: :replace with empty whitelist rejects all function codes" do
+    {:ok, pid, port} = start_server(fc_map_mode: :replace, fc_map: %{})
+
+    {:ok, client} =
+      Modbuv.Tcp.Client.start_link(ip: {127, 0, 0, 1}, tcp_port: port, timeout: 1_000)
+
+    assert :ok = Modbuv.Tcp.Client.connect(client)
+
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 0, 1})
+    assert {:error, :efun} = Modbuv.Tcp.Client.confirmation(client)
+
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {6, :w, :reg}, 0, 99})
+    assert {:error, :efun} = Modbuv.Tcp.Client.confirmation(client)
+
+    Modbuv.Tcp.Client.stop(client)
+    Server.stop(pid)
+  end
+
+  test "set_fc_map returns error on invalid entry without crashing the server" do
+    {:ok, pid, _port} = start_server()
+
+    assert {:error, {:invalid_fc_map, _}} = Server.set_fc_map(pid, %{999 => {:r, :reg, :hr}})
+    assert {:error, {:invalid_fc_map_mode, :bogus}} = Server.set_fc_map(pid, %{}, mode: :bogus)
+    assert Process.alive?(pid)
+
+    Server.stop(pid)
+  end
 end

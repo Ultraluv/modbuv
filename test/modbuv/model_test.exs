@@ -42,4 +42,28 @@ defmodule Modbuv.ModelTest do
     assert Shared.state(pid)[1][{:hr, 0}] == 10
     assert :ok = Shared.stop(pid)
   end
+
+  test "put_registers atomically updates :hr and :ir and validates bounds" do
+    assert {:ok, m} = Model.put_registers(@model, 1, :hr, 0, [100, 200])
+    assert m[1][{:hr, 0}] == 100
+    assert m[1][{:hr, 1}] == 200
+
+    assert {:ok, m2} = Model.put_registers(m, 1, :ir, 0, [300])
+    assert m2[1][{:ir, 0}] == 300
+
+    # Unmapped address in range rolls back completely
+    assert {{:error, :eaddr}, unchanged} = Model.put_registers(@model, 1, :hr, 1, [99, 100])
+    assert unchanged == @model
+
+    # Unknown unit
+    assert {{:error, :eaddr}, ^unchanged} = Model.put_registers(@model, 2, :hr, 0, [1])
+
+    # Invalid region, empty values, out-of-range 16-bit value, or address wraparound
+    assert {{:error, :einval}, _} = Model.put_registers(@model, 1, :c, 0, [1])
+    assert {{:error, :einval}, _} = Model.put_registers(@model, 1, :hr, 0, [])
+    assert {{:error, :einval}, _} = Model.put_registers(@model, 1, :hr, 0, [10, 65_536])
+    assert {{:error, :einval}, _} = Model.put_registers(@model, 1, :hr, 0, [-1])
+    assert {{:error, :einval}, _} = Model.put_registers(@model, 1, :hr, 65_535, [1, 2])
+    assert {{:error, :einval}, _} = Model.put_registers(@model, 256, :hr, 0, [1])
+  end
 end

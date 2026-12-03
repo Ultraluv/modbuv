@@ -37,6 +37,37 @@ defmodule Modbuv.FcMap do
     Map.merge(base, overrides)
   end
 
+  @doc "Validates and returns `entries` as a complete function-code whitelist without merging `@default`."
+  @spec replace(map()) :: map()
+  def replace(entries) when is_map(entries) do
+    Enum.each(entries, fn {fc, entry} -> validate!(fc, entry) end)
+    entries
+  end
+
+  @doc false
+  @spec build(map(), :merge | :replace, map()) :: {:ok, map()} | {:error, term()}
+  def build(entries, mode \\ :merge, base \\ @default)
+
+  def build(entries, :merge, base) when is_map(entries) and is_map(base) do
+    {:ok, merge(base, entries)}
+  rescue
+    e in ArgumentError -> {:error, {:invalid_fc_map, Exception.message(e)}}
+  end
+
+  def build(entries, :replace, _base) when is_map(entries) do
+    {:ok, replace(entries)}
+  rescue
+    e in ArgumentError -> {:error, {:invalid_fc_map, Exception.message(e)}}
+  end
+
+  def build(entries, _mode, _base) when not is_map(entries) do
+    {:error, {:invalid_fc_map, entries}}
+  end
+
+  def build(_entries, mode, _base) do
+    {:error, {:invalid_fc_map_mode, mode}}
+  end
+
   @spec lookup(map(), integer()) :: {:ok, tuple()} | :error
   def lookup(map, fc), do: Map.fetch(map, fc)
 

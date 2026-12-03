@@ -32,7 +32,7 @@ Add `modbuv` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:modbuv, "~> 0.1.8"}
+    {:modbuv, "~> 0.1.9"}
   ]
 end
 ```
@@ -140,12 +140,27 @@ model = %{
 # Start server listening on port 502 (or 0 for ephemeral port)
 {:ok, server} = Server.start_link(port: 502, model: model)
 
-# Directly update or query server DB from Elixir
+# Or bind to a specific local IP with a strict read-only FC03/FC04 whitelist
+{:ok, ro_server} =
+  Server.start_link(
+    port: 1502,
+    bind_ip: {127, 0, 0, 2},
+    model: %{1 => %{{:hr, 0} => 10, {:hr, 1} => 20, {:ir, 0} => 200}},
+    fc_map_mode: :replace,
+    fc_map: %{3 => {:r, :reg, :hr}, 4 => {:r, :reg, :ir}}
+  )
+
+# Atomically refresh local :hr or :ir registers independent of fc_map
+:ok = Server.put_registers(ro_server, 1, :hr, 0, [111, 222])
+:ok = Server.put_registers(ro_server, 1, :ir, 0, [333])
+
+# Directly update or query server DB via frame tuples (enforces fc_map)
 Server.update(server, {1, {6, :w, :reg}, 0, 99})
 [99] = Server.update(server, {1, {3, :r, :reg}, 0, 1})
 db = Server.get_db(server)
 
 # Stop server cleanly
+Server.stop(ro_server)
 Server.stop(server)
 ```
 
@@ -298,6 +313,10 @@ Modbuv.CRC.crc(<<0x01, 0x03, 0x00, 0x00, 0x00, 0x01>>) # => 0x0A84
   - `[:modbuv, :connection, :connect, :stop]` — emitted on every TCP connect attempt (`duration`, `connection_id`, `host`, `port`, `result: :ok | :error`, `reason`).
   - `[:modbuv, :connection, :closed]` — emitted once when an established TCP connection closes (`connection_id`, `reason: :local_close | :peer_closed | {:tcp_error, r} | {:send_error, r} | :protocol_error`, `inflight_count`).
   - `[:modbuv, :serial, :open, :stop]` — emitted on every RTU serial open attempt (`role: :master | :slave`, `tty`, `result`, normalized `reason: :permission_denied | :not_found | :busy | ...`, `raw_reason`, `duration`).
+- **Server & Model Lifecycle**
+  - `[:modbuv, :server, :listen, :stop]` — emitted on every TCP server bind/listen attempt (`bind_ip`, `port`, `fc_map_mode`, `result: :ok | :error`, `reason`, `duration`).
+  - `[:modbuv, :server, :request, :stop]` — emitted when a TCP server handler completes a request or returns a Modbus exception (`slave`, `fc`, `start_address`, `quantity`, `transaction_id`, `result: :ok | :exception | :error`, `reason`, `exception_code`, `duration`).
+  - `[:modbuv, :model, :put_registers, :stop]` — emitted on every `Server.put_registers/5` or `Slave.put_registers/5` call (`transport`, `role`, `unit`, `region`, `start_address`, `quantity`, `result`, `reason`, `duration`).
 - **Request Lifecycle**
   - `[:modbuv, :request, :start]` — emitted immediately before a request enters the transport send attempt.
   - `[:modbuv, :request, :stop]` — emitted **exactly once** per request when it succeeds, times out, fails to send, receives a Modbus exception, or is aborted by disconnect.

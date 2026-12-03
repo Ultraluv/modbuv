@@ -82,4 +82,29 @@ defmodule Modbuv.RtuSlaveTest do
 
     :ok = Slave.stop(pid)
   end
+
+  test "supports fc_map_mode: :replace and put_registers/5 on RTU slave" do
+    bus_name = "slave_ro_#{System.unique_integer([:positive])}"
+    model = %{1 => %{{:hr, 0} => 10, {:hr, 1} => 11, {:ir, 0} => 50}}
+
+    {:ok, pid} =
+      Slave.start_link(
+        tty: "virtual:#{bus_name}",
+        model: model,
+        fc_map_mode: :replace,
+        fc_map: %{3 => {:r, :reg, :hr}, 4 => {:r, :reg, :ir}}
+      )
+
+    assert [10, 11] == Slave.request(pid, {1, {3, :r, :reg}, 0, 2})
+    assert [50] == Slave.request(pid, {1, {4, :r, :reg}, 0, 1})
+    assert {:error, :efun} == Slave.request(pid, {1, {6, :w, :reg}, 0, 99})
+
+    assert :ok = Slave.put_registers(pid, 1, :hr, 0, [123, 456])
+    assert :ok = Slave.put_registers(pid, 1, :ir, 0, [789])
+
+    assert [123, 456] == Slave.request(pid, {1, {3, :r, :reg}, 0, 2})
+    assert [789] == Slave.request(pid, {1, {4, :r, :reg}, 0, 1})
+
+    :ok = Slave.stop(pid)
+  end
 end

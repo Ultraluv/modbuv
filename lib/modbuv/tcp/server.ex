@@ -6,10 +6,10 @@ defmodule Modbuv.Tcp.Server do
 
   use GenServer
 
-  alias Modbuv.{FcMap, Model.Shared}
+  alias Modbuv.{FcMap, Model.Shared, Telemetry}
   alias Modbuv.Tcp.Server.{Handler, Supervisor}
 
-  @doc "Starts the TCP server GenServer. `params` must include `:model` and may include `:port`, `:timeout`, `:active`, `:fc_map`, and `:sup_opts`."
+  @doc "Starts the TCP server GenServer. `params` must include `:model` and may include `:port`, `:bind_ip`, `:timeout`, `:active`, `:fc_map`, `:fc_map_mode` (`:merge` or `:replace`), and `:sup_opts`."
   @spec start_link(keyword(), keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(params, gen_opts \\ []) do
     GenServer.start_link(__MODULE__, {params, self()}, gen_opts)
@@ -34,14 +34,22 @@ defmodule Modbuv.Tcp.Server do
     end
   end
 
+  @doc "Atomically writes a contiguous block of 16-bit registers (`:hr` or `:ir`) directly into the server's local model, independent of `fc_map`."
+  @spec put_registers(pid(), 0..255, :hr | :ir, 0..65535, [0..65535]) ::
+          :ok | {:error, :einval | :eaddr}
+  def put_registers(pid, unit, region, start_address, values) do
+    GenServer.call(pid, {:put_registers, unit, region, start_address, values})
+  end
+
   @doc "Returns the raw DB map currently held by the server's shared model."
   @spec get_db(pid()) :: map()
   def get_db(pid), do: GenServer.call(pid, :get_db)
 
-  @doc "Updates the server's function code mapping at runtime and propagates it to all active handlers."
-  @spec set_fc_map(pid(), map()) :: :ok
-  def set_fc_map(pid, overrides) when is_map(overrides) do
-    GenServer.call(pid, {:set_fc_map, overrides})
+  @doc "Updates the server's function code mapping at runtime and propagates it to all active handlers. Accepts `mode: :merge | :replace` (default `:merge`)."
+  @spec set_fc_map(pid(), map(), keyword()) :: :ok | {:error, term()}
+  def set_fc_map(pid, overrides, opts \\ []) when is_map(overrides) and is_list(opts) do
+    mode = Keyword.get(opts, :mode, :merge)
+    GenServer.call(pid, {:set_fc_map, overrides, mode})
   end
 
   @impl true
@@ -51,41 +59,42 @@ defmodule Modbuv.Tcp.Server do
     model = Keyword.fetch!(params, :model)
     active = Keyword.get(params, :active, false)
     parent_pid = if active, do: parent_pid
-    fc_map = FcMap.merge(Keyword.get(params, :fc_map, %{}))
+    fc_map_mode = Keyword.get(params, :fc_map_mode, :merge)
+    raw_fc_map = Keyword.get(params, :fc_map, %{})
+    bind_ip = Keyword.get(params, :bind_ip)
     sup_opts = Keyword.get(params, :sup_opts, [])
+    started = System.monotonic_time()
 
-    case :gen_tcp.listen(port, [
-           :binary,
-           packet: :raw,
-           active: false,
-           reuseaddr: true,
-           nodelay: true
-         ]) do
-      {:ok, listen} ->
-        {:ok, actual_port} = :inet.port(listen)
-        {:ok, model_pid} = Shared.start_link(model)
-        {:ok, sup} = Supervisor.start_link(sup_opts)
-        server_pid = self()
+    with {:ok, fc_map} <- FcMap.build(raw_fc_map, fc_map_mode),
+         {:ok, listen_opts, resolved_ip} <- build_listen_opts(bind_ip),
+         {:ok, listen} <- :gen_tcp.listen(port, listen_opts) do
+      {:ok, actual_port} = :inet.port(listen)
+      Telemetry.server_listen_stop(resolved_ip, actual_port, fc_map_mode, started, :ok)
+      {:ok, model_pid} = Shared.start_link(model)
+      {:ok, sup} = Supervisor.start_link(sup_opts)
+      server_pid = self()
 
-        {:ok, acceptor} =
-          Task.start_link(fn ->
-            accept_loop(listen, sup, model_pid, parent_pid, server_pid, fc_map)
-          end)
+      {:ok, acceptor} =
+        Task.start_link(fn ->
+          accept_loop(listen, sup, model_pid, parent_pid, server_pid, fc_map)
+        end)
 
-        state = %{
-          port: actual_port,
-          listen: listen,
-          sup: sup,
-          acceptor: acceptor,
-          model_pid: model_pid,
-          parent_pid: parent_pid,
-          fc_map: fc_map,
-          timeout: timeout
-        }
+      state = %{
+        port: actual_port,
+        bind_ip: resolved_ip,
+        listen: listen,
+        sup: sup,
+        acceptor: acceptor,
+        model_pid: model_pid,
+        parent_pid: parent_pid,
+        fc_map: fc_map,
+        timeout: timeout
+      }
 
-        {:ok, state}
-
+      {:ok, state}
+    else
       {:error, reason} ->
+        Telemetry.server_listen_stop(bind_ip, port, fc_map_mode, started, {:error, reason})
         {:stop, reason}
     end
   end
@@ -103,19 +112,41 @@ defmodule Modbuv.Tcp.Server do
     {:reply, result, state}
   end
 
+  def handle_call({:put_registers, unit, region, start_address, values}, _from, state) do
+    started = System.monotonic_time()
+    result = Shared.put_registers(state.model_pid, unit, region, start_address, values)
+
+    Telemetry.put_registers_stop(
+      :tcp,
+      :server,
+      unit,
+      region,
+      start_address,
+      values,
+      started,
+      result
+    )
+
+    {:reply, result, state}
+  end
+
   def handle_call(:get_fc_map, _from, state) do
     {:reply, state.fc_map, state}
   end
 
-  def handle_call({:set_fc_map, overrides}, _from, state) do
-    new_fc_map = FcMap.merge(state.fc_map, overrides)
+  def handle_call({:set_fc_map, overrides, mode}, _from, state) do
+    case FcMap.build(overrides, mode, state.fc_map) do
+      {:ok, new_fc_map} ->
+        for {_id, child_pid, _type, _modules} <- DynamicSupervisor.which_children(state.sup),
+            is_pid(child_pid) do
+          send(child_pid, {:set_fc_map, new_fc_map})
+        end
 
-    for {_id, child_pid, _type, _modules} <- DynamicSupervisor.which_children(state.sup),
-        is_pid(child_pid) do
-      send(child_pid, {:set_fc_map, new_fc_map})
+        {:reply, :ok, %{state | fc_map: new_fc_map}}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
     end
-
-    {:reply, :ok, %{state | fc_map: new_fc_map}}
   end
 
   def handle_call(:get_db, _from, state) do
@@ -186,4 +217,55 @@ defmodule Modbuv.Tcp.Server do
 
   defp unwrap({:ok, values}), do: values
   defp unwrap(other), do: other
+
+  defp build_listen_opts(nil) do
+    {:ok, [:binary, packet: :raw, active: false, reuseaddr: true, nodelay: true], nil}
+  end
+
+  defp build_listen_opts(bind_ip) do
+    case parse_bind_ip(bind_ip) do
+      {:ok, ip_tuple} when tuple_size(ip_tuple) == 4 ->
+        {:ok,
+         [:binary, packet: :raw, active: false, reuseaddr: true, nodelay: true, ip: ip_tuple],
+         ip_tuple}
+
+      {:ok, ip_tuple} when tuple_size(ip_tuple) == 8 ->
+        {:ok,
+         [
+           :binary,
+           :inet6,
+           packet: :raw,
+           active: false,
+           reuseaddr: true,
+           nodelay: true,
+           ip: ip_tuple
+         ], ip_tuple}
+
+      :error ->
+        {:error, {:invalid_bind_ip, bind_ip}}
+    end
+  end
+
+  defp parse_bind_ip({a, b, c, d} = ip)
+       when is_integer(a) and a in 0..255 and is_integer(b) and b in 0..255 and is_integer(c) and
+              c in 0..255 and is_integer(d) and d in 0..255 do
+    {:ok, ip}
+  end
+
+  defp parse_bind_ip({a, b, c, d, e, f, g, h} = ip)
+       when is_integer(a) and a in 0..65_535 and is_integer(b) and b in 0..65_535 and
+              is_integer(c) and c in 0..65_535 and is_integer(d) and d in 0..65_535 and
+              is_integer(e) and e in 0..65_535 and is_integer(f) and f in 0..65_535 and
+              is_integer(g) and g in 0..65_535 and is_integer(h) and h in 0..65_535 do
+    {:ok, ip}
+  end
+
+  defp parse_bind_ip(ip) when is_binary(ip) do
+    case :inet.parse_address(String.to_charlist(ip)) do
+      {:ok, ip_tuple} -> {:ok, ip_tuple}
+      {:error, _} -> :error
+    end
+  end
+
+  defp parse_bind_ip(_other), do: :error
 end

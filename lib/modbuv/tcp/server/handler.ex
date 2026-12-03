@@ -3,7 +3,7 @@ defmodule Modbuv.Tcp.Server.Handler do
 
   use GenServer
 
-  alias Modbuv.{Codec, FcMap, Tcp}
+  alias Modbuv.{Codec, FcMap, Tcp, Telemetry}
   alias Modbuv.Model.Shared
 
   @spec start_link({port(), map()}) :: {:ok, pid()}
@@ -55,42 +55,92 @@ defmodule Modbuv.Tcp.Server.Handler do
   def handle_info(_message, state), do: {:noreply, state}
 
   defp handle_adu(adu, state) do
+    started = System.monotonic_time()
     <<transid::16, _::binary>> = adu
     unit = :binary.at(adu, 6)
 
     case Tcp.parse_req(adu, state.fc_map) do
       {:ok, frame, _transid} ->
-        if known_slave?(state.model_pid, unit), do: process_frame(frame, transid, state)
+        if known_slave?(state.model_pid, unit) do
+          process_frame(frame, transid, started, state)
+        end
 
       {:error, reason, fc} ->
         if is_integer(fc) and fc in 1..127 and known_slave?(state.model_pid, unit) do
           send_exception(state.socket, unit, fc, reason, transid)
           notify_exception(state.parent_pid, adu, unit, fc, reason, transid)
+
+          Telemetry.server_request_stop(
+            %{
+              transport: :tcp,
+              role: :server,
+              slave: unit,
+              fc: fc,
+              start_address: nil,
+              quantity: nil,
+              transaction_id: transid
+            },
+            started,
+            {:error, reason}
+          )
         end
     end
   end
 
-  defp process_frame({unit, {fc, direction, _width}, _address, _argument} = frame, transid, state) do
+  defp process_frame(
+         {unit, {fc, direction, _width}, _address, _argument} = frame,
+         transid,
+         started,
+         state
+       ) do
+    meta = %{
+      transport: :tcp,
+      role: :server,
+      slave: unit,
+      fc: fc,
+      start_address: elem(frame, 2),
+      quantity: frame_quantity(frame),
+      transaction_id: transid
+    }
+
     case FcMap.lookup(state.fc_map, fc) do
       {:ok, entry} ->
         region = region(entry)
 
-        if direction == :r and not Codec.response_encodable?(frame) do
-          send_exception(state.socket, unit, fc, :einval, transid)
-        else
-          case Shared.apply(state.model_pid, frame, region) do
-            {:ok, values} -> :gen_tcp.send(state.socket, Tcp.pack_res(frame, values, transid))
-            {:error, reason} -> send_exception(state.socket, unit, fc, reason, transid)
-            nil -> :ok
-          end
-        end
+        result =
+          if direction == :r and not Codec.response_encodable?(frame) do
+            send_exception(state.socket, unit, fc, :einval, transid)
+            {:error, :einval}
+          else
+            case Shared.apply(state.model_pid, frame, region) do
+              {:ok, values} ->
+                :gen_tcp.send(state.socket, Tcp.pack_res(frame, values, transid))
 
+              {:error, reason} ->
+                send_exception(state.socket, unit, fc, reason, transid)
+                {:error, reason}
+
+              nil ->
+                :ok
+            end
+          end
+
+        Telemetry.server_request_stop(meta, started, result)
         notify(state.parent_pid, frame)
 
       :error ->
         send_exception(state.socket, unit, fc, :efun, transid)
+        Telemetry.server_request_stop(meta, started, {:error, :efun})
     end
   end
+
+  defp frame_quantity({_unit, {_fc, :r, _width}, _addr, count}) when is_integer(count), do: count
+
+  defp frame_quantity({_unit, {_fc, :w, _width}, _addr, values}) when is_list(values),
+    do: length(values)
+
+  defp frame_quantity({_unit, {_fc, :w, _width}, _addr, value}) when is_integer(value), do: 1
+  defp frame_quantity(_frame), do: nil
 
   defp region({:r, _width, region}), do: region
   defp region({:w, _width, region, _mode}), do: region

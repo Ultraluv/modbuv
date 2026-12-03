@@ -26,6 +26,17 @@ defmodule Modbuv.Telemetry do
       * `:result` — `:ok`, `:timeout`, `:exception`, `:closed`, or `:error`
       * `:reason` — `nil` on `:ok`, or the underlying error/exception reason
       * `:exception_code` — Modbus exception code (`1..11` or raw integer) when `:result` is `:exception`, otherwise `nil`
+
+  ### Server & Model Lifecycle
+  * `[:modbuv, :server, :listen, :stop]` — emitted on every TCP server bind/listen attempt.
+    * Measurements: `%{duration: native, monotonic_time: native}`
+    * Metadata: `%{transport: :tcp, role: :server, bind_ip: term(), port: integer(), fc_map_mode: :merge | :replace | term(), result: :ok | :error, reason: term() | nil}`
+  * `[:modbuv, :server, :request, :stop]` — emitted when a TCP server handler finishes serving a request or returning an exception.
+    * Measurements: `%{duration: native, monotonic_time: native}`
+    * Metadata: `%{transport: :tcp, role: :server, slave: integer(), fc: integer(), start_address: integer() | nil, quantity: integer() | nil, transaction_id: integer(), result: :ok | :exception | :error, reason: term() | nil, exception_code: integer() | nil}`
+  * `[:modbuv, :model, :put_registers, :stop]` — emitted on every `put_registers/5` local model update on TCP Server or RTU Slave.
+    * Measurements: `%{duration: native, monotonic_time: native, quantity: non_neg_integer()}`
+    * Metadata: `%{transport: :tcp | :rtu, role: :server | :slave, unit: term(), region: term(), start_address: term(), quantity: non_neg_integer(), result: :ok | :error, reason: term() | nil}`
   """
 
   alias Modbuv.Codec
@@ -130,6 +141,98 @@ defmodule Modbuv.Telemetry do
     :telemetry.execute(
       [:modbuv, :serial, :open, :stop],
       %{duration: now - started_at, monotonic_time: now},
+      metadata
+    )
+  end
+
+  @doc false
+  @spec server_listen_stop(
+          term(),
+          integer(),
+          term(),
+          integer(),
+          :ok | {:error, term()}
+        ) :: :ok
+  def server_listen_stop(bind_ip, port, fc_map_mode, started_at, result) do
+    now = System.monotonic_time()
+
+    {status, reason} =
+      case result do
+        :ok -> {:ok, nil}
+        {:error, reason} -> {:error, reason}
+      end
+
+    metadata = %{
+      transport: :tcp,
+      role: :server,
+      bind_ip: bind_ip,
+      port: port,
+      fc_map_mode: fc_map_mode,
+      result: status,
+      reason: reason
+    }
+
+    :telemetry.execute(
+      [:modbuv, :server, :listen, :stop],
+      %{duration: now - started_at, monotonic_time: now},
+      metadata
+    )
+  end
+
+  @doc false
+  @spec server_request_stop(map(), integer(), term()) :: :ok
+  def server_request_stop(metadata, started_at, result) do
+    now = System.monotonic_time()
+    {status, reason, exception_code} = classify(:response, result)
+
+    stop_metadata =
+      metadata
+      |> Map.put(:result, status)
+      |> Map.put(:reason, reason)
+      |> Map.put(:exception_code, exception_code)
+
+    :telemetry.execute(
+      [:modbuv, :server, :request, :stop],
+      %{duration: now - started_at, monotonic_time: now},
+      stop_metadata
+    )
+  end
+
+  @doc false
+  @spec put_registers_stop(
+          :tcp | :rtu,
+          :server | :slave,
+          term(),
+          term(),
+          term(),
+          term(),
+          integer(),
+          :ok | {:error, term()}
+        ) :: :ok
+  def put_registers_stop(transport, role, unit, region, start_address, values, started_at, result) do
+    now = System.monotonic_time()
+    quantity = if is_list(values), do: length(values), else: 0
+
+    {status, reason} =
+      case result do
+        :ok -> {:ok, nil}
+        {:error, reason} -> {:error, reason}
+      end
+
+    metadata = %{
+      transport: transport,
+      role: role,
+      unit: unit,
+      region: region,
+      start_address: start_address,
+      quantity: quantity,
+      result: status,
+      reason: reason
+    }
+
+    :telemetry.execute(
+      [:modbuv, :model, :put_registers, :stop],
+      %{duration: now - started_at, monotonic_time: now, quantity: quantity},
       metadata
     )
   end

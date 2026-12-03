@@ -95,6 +95,10 @@ defmodule Modbuv.Tcp.Client do
 
   def handle_call({:configure, _params}, _from, state), do: {:reply, :error, state}
 
+  def handle_call(:connect, _from, %__MODULE__{status: :connected} = state) do
+    {:reply, :ok, state}
+  end
+
   def handle_call(:connect, {from, _ref}, state) do
     started = System.monotonic_time()
 

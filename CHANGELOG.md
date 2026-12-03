@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.9 - 2026-12-03
+
+### Features
+- **TCP Server Local Bind IP (`bind_ip`)**: Added optional `:bind_ip` parameter to `Modbuv.Tcp.Server.start_link/2` supporting IPv4/IPv6 tuples and IP strings (`{127, 0, 0, 2}`, `{0, 0, 0, 0}`, `"127.0.0.1"`). Returns explicit `{:error, {:invalid_bind_ip, _}}` on invalid format and preserves OS bind errors (e.g. `:eaddrnotavail`).
+- **Explicit Function-Code Whitelist (`fc_map_mode: :replace`)**: Added `Modbuv.FcMap.replace/1` and `fc_map_mode: :merge | :replace` (default `:merge`) to `Modbuv.Tcp.Server` and `Modbuv.Rtu.Slave` (and `mode:` option on `set_fc_map/3`). Enables strict read-only whitelists (e.g. FC03/FC04 only) where omitted write codes return Modbus exception `0x01` (`:efun`), and explicit empty whitelists reject all function codes.
+- **Atomic Local Register Updates (`put_registers/5`)**: Added `Server.put_registers/5` and `Slave.put_registers/5` (backed by `Modbuv.Model.put_registers/5`) to atomically update contiguous `:hr` or `:ir` register blocks directly in the local model, independent of `fc_map`, with full unit/region/address/16-bit value validation.
+- **Server & Model Telemetry**: Added `[:modbuv, :server, :listen, :stop]`, `[:modbuv, :server, :request, :stop]`, and `[:modbuv, :model, :put_registers, :stop]` events.
+
 ## 0.1.8 - 2026-12-02
 
 ### Telemetry & Diagnostics
