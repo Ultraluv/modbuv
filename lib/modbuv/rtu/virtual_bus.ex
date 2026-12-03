@@ -44,7 +44,13 @@ defmodule Modbuv.Rtu.VirtualBus do
   end
 
   defp start_named(bus_name) do
-    case start_link(name: bus_name) do
+    gen_name =
+      case bus_name do
+        bin when is_binary(bin) -> {:global, {__MODULE__, bin}}
+        other -> other
+      end
+
+    case GenServer.start(__MODULE__, :ok, name: gen_name) do
       {:ok, pid} -> {:ok, pid}
       {:error, {:already_started, pid}} -> {:ok, pid}
       err -> err
@@ -69,14 +75,18 @@ defmodule Modbuv.Rtu.VirtualBus do
     end
   end
 
-  @doc "Broadcasts binary data to all peers on the bus except the sender."
+  @doc "Broadcasts binary data to all peers on the bus except the sender. Returns `{:error, :closed}` if the bus is not running."
   def broadcast(bus \\ @default_name, sender_pid, data) when is_binary(data) do
     case resolve_pid(bus) do
       pid when is_pid(pid) ->
-        if Process.alive?(pid), do: GenServer.cast(pid, {:broadcast, sender_pid, data}), else: :ok
+        if Process.alive?(pid) do
+          GenServer.cast(pid, {:broadcast, sender_pid, data})
+        else
+          {:error, :closed}
+        end
 
       _ ->
-        :ok
+        {:error, :closed}
     end
   end
 

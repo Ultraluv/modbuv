@@ -32,7 +32,7 @@ Add `modbuv` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:modbuv, "~> 0.1.11"}
+    {:modbuv, "~> 0.1.12"}
   ]
 end
 ```

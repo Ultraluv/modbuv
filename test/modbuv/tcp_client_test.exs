@@ -173,4 +173,62 @@ defmodule Modbuv.TcpClientTest do
     :gen_tcp.close(listen)
     Client.stop(c)
   end
+
+  test "active client skips occupied transid, validates response unit/fc before popping, and notifies d_pid on disconnect" do
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+
+    c = client(port, active: true, d_pid: self(), timeout: 2_000, max_inflight: 2)
+    {:ok, sock} = :gen_tcp.accept(listen)
+
+    req1 = {1, {3, :r, :reg}, 0, 1}
+    req2 = {1, {3, :r, :reg}, 1, 1}
+    req3 = {1, {3, :r, :reg}, 2, 1}
+
+    assert :ok = Client.request(c, req1)
+    assert :ok = Client.request(c, req2)
+    # Enforces max_inflight: 2
+    assert {:error, :busy} = Client.request(c, req3)
+
+    # Wrong unit/FC response for transid 0 must NOT remove req1
+    wrong_unit_adu = Tcp.pack_res({2, {3, :r, :reg}, 0, 1}, [999], 0)
+    :ok = :gen_tcp.send(sock, wrong_unit_adu)
+    refute_receive {:modbuv_tcp, ^req1, _}, 50
+    assert Map.has_key?(Client.state(c).pending_msg, 0)
+
+    # Valid out-of-order response for transid 1 succeeds
+    :ok = :gen_tcp.send(sock, Tcp.pack_res(req2, [22], 1))
+    assert_receive {:modbuv_tcp, ^req2, [22]}, 500
+
+    # Force transid wrap back to 0 (which is still occupied by req1) -> must skip to 1!
+    :sys.replace_state(c, fn s -> %{s | transid: 0} end)
+    assert :ok = Client.request(c, req3)
+    assert Map.keys(Client.state(c).pending_msg) |> Enum.sort() == [0, 1]
+
+    # Disconnect notifies d_pid for BOTH remaining inflight requests
+    :gen_tcp.close(sock)
+    assert_receive {:modbuv_tcp, ^req1, {:error, :closed}}, 500
+    assert_receive {:modbuv_tcp, ^req3, {:error, :closed}}, 500
+
+    :gen_tcp.close(listen)
+    Client.stop(c)
+  end
+
+  test "passive client rejects MBAP length > 254 without reading oversized body" do
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+
+    c = client(port, timeout: 500)
+    {:ok, sock} = :gen_tcp.accept(listen)
+
+    assert :ok = Client.request(c, {1, {3, :r, :reg}, 0, 1})
+    # Send 6-byte header claiming length = 500 (> 254) with no body bytes
+    :ok = :gen_tcp.send(sock, <<0::16, 0::16, 500::16>>)
+    assert {:error, :ebadresp} = Client.confirmation(c)
+    assert %{status: :closed} = Client.state(c)
+
+    :gen_tcp.close(sock)
+    :gen_tcp.close(listen)
+    Client.stop(c)
+  end
 end

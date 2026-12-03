@@ -20,9 +20,10 @@ defmodule Modbuv.Rtu.Slave do
             transport: Transport.UART,
             uart_opts: [],
             fc_map: %{},
+            read_registers: nil,
             status: :closed
 
-  @doc "Starts the RTU slave GenServer. `params` must include `:tty` and `:model`, and may include `:active`, `:timeout`, `:uart_opts`, and `:fc_map`."
+  @doc "Starts the RTU slave GenServer. `params` must include `:tty` and `:model`, and may include `:active`, `:timeout`, `:uart_opts`, `:fc_map`, `:fc_map_mode` (`:merge` or `:replace`), and `:read_registers`."
   @spec start_link(keyword(), keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(params, gen_opts \\ []) do
     GenServer.start_link(__MODULE__, {params, self()}, gen_opts)
@@ -83,45 +84,47 @@ defmodule Modbuv.Rtu.Slave do
     uart_opts = Keyword.merge(default_uart_opts, Keyword.get(params, :uart_opts, []))
     fc_map_mode = Keyword.get(params, :fc_map_mode, :merge)
     raw_fc_map = Keyword.get(params, :fc_map, %{})
+    read_registers = Keyword.get(params, :read_registers)
 
-    case FcMap.build(raw_fc_map, fc_map_mode) do
-      {:ok, fc_map} ->
-        parent_pid = if active, do: parent_pid
+    with {:ok, fc_map} <- FcMap.build(raw_fc_map, fc_map_mode),
+         :ok <- validate_read_registers(read_registers) do
+      parent_pid = if active, do: parent_pid
 
-        transport = Transport.resolve_transport(params, tty)
-        {:ok, model_pid} = Shared.start_link(model)
-        {:ok, uart_pid} = transport.start_link()
+      transport = Transport.resolve_transport(params, tty)
+      {:ok, model_pid} = Shared.start_link(model)
+      {:ok, uart_pid} = transport.start_link()
 
-        started = System.monotonic_time()
+      started = System.monotonic_time()
 
-        open_result =
-          transport.open(
-            uart_pid,
-            tty,
-            [framing: {Framer, fc_map: fc_map}, active: true] ++ uart_opts
-          )
+      open_result =
+        transport.open(
+          uart_pid,
+          tty,
+          [framing: {Framer, fc_map: fc_map}, active: true] ++ uart_opts
+        )
 
-        Telemetry.serial_open_stop(:slave, tty, started, open_result)
+      Telemetry.serial_open_stop(:slave, tty, started, open_result)
 
-        status =
-          case open_result do
-            :ok -> :open
-            {:error, _reason} -> :closed
-          end
+      status =
+        case open_result do
+          :ok -> :open
+          {:error, _reason} -> :closed
+        end
 
-        state = %__MODULE__{
-          model_pid: model_pid,
-          parent_pid: parent_pid,
-          tty: tty,
-          uart_pid: uart_pid,
-          transport: transport,
-          uart_opts: uart_opts,
-          fc_map: fc_map,
-          status: status
-        }
+      state = %__MODULE__{
+        model_pid: model_pid,
+        parent_pid: parent_pid,
+        tty: tty,
+        uart_pid: uart_pid,
+        transport: transport,
+        uart_opts: uart_opts,
+        fc_map: fc_map,
+        read_registers: read_registers,
+        status: status
+      }
 
-        {:ok, state}
-
+      {:ok, state}
+    else
       {:error, reason} ->
         {:stop, reason}
     end
@@ -172,11 +175,17 @@ defmodule Modbuv.Rtu.Slave do
   def handle_call({:set_fc_map, overrides, mode}, _from, state) do
     case FcMap.build(overrides, mode, state.fc_map) do
       {:ok, new_fc_map} ->
-        if state.status == :open and is_pid(state.uart_pid) and Process.alive?(state.uart_pid) do
-          state.transport.configure(state.uart_pid, framing: {Framer, fc_map: new_fc_map})
-        end
+        configure_result =
+          if state.status == :open and is_pid(state.uart_pid) and Process.alive?(state.uart_pid) do
+            state.transport.configure(state.uart_pid, framing: {Framer, fc_map: new_fc_map})
+          else
+            :ok
+          end
 
-        {:reply, :ok, %{state | fc_map: new_fc_map}}
+        case configure_result do
+          :ok -> {:reply, :ok, %{state | fc_map: new_fc_map}}
+          {:error, reason} -> {:reply, {:error, reason}, state}
+        end
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -200,7 +209,26 @@ defmodule Modbuv.Rtu.Slave do
 
   def handle_info({tag, _device, {:error, :ecrc, raw}}, state)
       when tag in [:circuits_uart, :modbuv_transport] do
+    started = System.monotonic_time()
     notify(state.parent_pid, {:slave_error, raw, :ecrc})
+
+    slave = if is_binary(raw) and byte_size(raw) >= 1, do: :binary.at(raw, 0), else: nil
+    fc = if is_binary(raw) and byte_size(raw) >= 2, do: :binary.at(raw, 1), else: nil
+
+    Telemetry.server_request_stop(
+      %{
+        transport: :rtu,
+        role: :slave,
+        tty: state.tty,
+        slave: slave,
+        fc: fc,
+        start_address: nil,
+        quantity: nil
+      },
+      started,
+      {:error, :ecrc}
+    )
+
     {:noreply, state}
   end
 
@@ -222,7 +250,10 @@ defmodule Modbuv.Rtu.Slave do
     started = System.monotonic_time()
 
     case Rtu.parse_req(raw, state.fc_map) do
-      {:ok, {slave, {fc, direction, _width}, address, _argument} = frame} ->
+      {:ok, {0, {fc, :w, _width}, address, _argument} = frame} ->
+        handle_broadcast_write(frame, fc, address, started, state)
+
+      {:ok, {slave, {fc, direction, width}, address, argument} = frame} ->
         if known_slave?(state.model_pid, slave) do
           meta = %{
             transport: :rtu,
@@ -244,22 +275,22 @@ defmodule Modbuv.Rtu.Slave do
                     send_response(state, Rtu.pack_exception(slave, fc, :einval))
                     {:error, :einval}
 
-                  direction == :r and address + elem(frame, 3) > 65_536 ->
+                  direction == :r and address + argument > 65_536 ->
                     send_response(state, Rtu.pack_exception(slave, fc, :eaddr))
                     {:error, :eaddr}
 
                   true ->
-                    case Shared.apply(state.model_pid, frame, region) do
-                      {:ok, values} ->
-                        send_response(state, Rtu.pack_res(frame, values))
-
-                      {:error, reason} ->
-                        send_response(state, Rtu.pack_exception(slave, fc, reason))
-                        {:error, reason}
-
-                      nil ->
-                        :ok
-                    end
+                    execute_frame(
+                      frame,
+                      slave,
+                      fc,
+                      direction,
+                      width,
+                      region,
+                      address,
+                      argument,
+                      state
+                    )
                 end
 
               Telemetry.server_request_stop(meta, started, result)
@@ -275,6 +306,115 @@ defmodule Modbuv.Rtu.Slave do
         maybe_exception(raw, fc, reason, started, state)
     end
   end
+
+  defp handle_broadcast_write(
+         {0, {fc, :w, width}, address, argument} = frame,
+         fc,
+         address,
+         started,
+         state
+       ) do
+    meta = %{
+      transport: :rtu,
+      role: :slave,
+      tty: state.tty,
+      slave: 0,
+      fc: fc,
+      start_address: address,
+      quantity: frame_quantity(frame)
+    }
+
+    case FcMap.lookup(state.fc_map, fc) do
+      {:ok, entry} ->
+        region = region(entry)
+        units = state.model_pid |> Shared.state() |> Map.keys() |> Enum.filter(&(&1 in 1..247))
+
+        Enum.each(units, fn unit ->
+          Shared.apply(state.model_pid, {unit, {fc, :w, width}, address, argument}, region)
+        end)
+
+        # Per Modbus over Serial Line spec, broadcast writes MUST remain silent on the bus.
+        Telemetry.server_request_stop(meta, started, :ok)
+        notify(state.parent_pid, {:slave_request, frame})
+
+      :error ->
+        Telemetry.server_request_stop(meta, started, {:error, :efun})
+    end
+  end
+
+  defp execute_frame(
+         frame,
+         slave,
+         fc,
+         :r,
+         :reg,
+         region,
+         address,
+         quantity,
+         %{read_registers: callback} = state
+       )
+       when is_function(callback, 1) and region in [:hr, :ir] do
+    req = %{
+      unit_id: slave,
+      function_code: fc,
+      region: region,
+      address: address,
+      quantity: quantity
+    }
+
+    case invoke_read_registers(callback, req, quantity) do
+      {:ok, values} ->
+        send_response(state, Rtu.pack_res(frame, values))
+
+      {:error, reason} ->
+        send_response(state, Rtu.pack_exception(slave, fc, reason))
+        {:error, reason}
+    end
+  end
+
+  defp execute_frame(frame, slave, fc, _direction, _width, region, _address, _argument, state) do
+    case Shared.apply(state.model_pid, frame, region) do
+      {:ok, values} ->
+        send_response(state, Rtu.pack_res(frame, values))
+
+      {:error, reason} ->
+        send_response(state, Rtu.pack_exception(slave, fc, reason))
+        {:error, reason}
+
+      nil ->
+        :ok
+    end
+  end
+
+  defp invoke_read_registers(callback, req, quantity) do
+    try do
+      case callback.(req) do
+        {:ok, values} when is_list(values) and length(values) == quantity ->
+          if Enum.all?(values, &(is_integer(&1) and &1 in 0..65_535)) do
+            {:ok, values}
+          else
+            {:error, :edevice}
+          end
+
+        {:error, reason} when reason in [:illegal_data_address, :eaddr] ->
+          {:error, :eaddr}
+
+        {:error, reason} when reason in [:server_device_failure, :edevice] ->
+          {:error, :edevice}
+
+        _other ->
+          {:error, :edevice}
+      end
+    rescue
+      _ -> {:error, :edevice}
+    catch
+      _, _ -> {:error, :edevice}
+    end
+  end
+
+  defp validate_read_registers(nil), do: :ok
+  defp validate_read_registers(fun) when is_function(fun, 1), do: :ok
+  defp validate_read_registers(other), do: {:error, {:invalid_read_registers, other}}
 
   defp maybe_exception(_raw, _fc, :ecrc, _started, _state), do: :ok
 

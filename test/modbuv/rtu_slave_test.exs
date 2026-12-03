@@ -107,4 +107,31 @@ defmodule Modbuv.RtuSlaveTest do
 
     :ok = Slave.stop(pid)
   end
+
+  test "set_fc_map preserves old fc_map when transport.configure fails" do
+    defmodule FailingConfigureTransport do
+      @behaviour Modbuv.Rtu.Transport
+      def start_link(_opts \\ []), do: Agent.start_link(fn -> :ok end)
+      def open(_pid, _tty, _opts), do: :ok
+      def close(_pid), do: :ok
+      def write(_pid, _data), do: :ok
+      def read(_pid, _timeout), do: {:ok, ""}
+      def flush(_pid, _dir \\ :receive), do: :ok
+      def configure(_pid, _opts), do: {:error, :eio}
+      def stop(pid), do: Agent.stop(pid)
+    end
+
+    {:ok, pid} =
+      Slave.start_link(
+        tty: "/dev/fake",
+        model: @model,
+        transport: FailingConfigureTransport
+      )
+
+    original_fc_map = Slave.state(pid).fc_map
+    assert {:error, :eio} = Slave.set_fc_map(pid, %{65 => {:r, :reg, :hr}})
+    assert Slave.state(pid).fc_map == original_fc_map
+
+    :ok = Slave.stop(pid)
+  end
 end

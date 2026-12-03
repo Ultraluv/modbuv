@@ -846,4 +846,50 @@ defmodule Modbuv.TelemetryTest do
     Client.stop(c)
     Server.stop(s)
   end
+
+  test "TCP Client.flush/1 emits :cancelled stop per inflight request and RTU slave emits :ecrc on bad frame" do
+    attach([[:modbuv, :request, :stop], [:modbuv, :server, :request, :stop]])
+
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+    c = client(port, active: true, d_pid: self(), timeout: 5_000, connection_id: "flush-conn")
+    {:ok, sock} = :gen_tcp.accept(listen)
+
+    assert :ok = Client.request(c, {1, {3, :r, :reg}, 0, 1})
+    assert {:ok, pending} = Client.flush(c)
+    assert map_size(pending) == 1
+
+    assert_receive {:telemetry, [:modbuv, :request, :stop], _,
+                    %{
+                      connection_id: "flush-conn",
+                      stage: :response,
+                      result: :error,
+                      reason: :cancelled
+                    }},
+                   500
+
+    :gen_tcp.close(sock)
+    :gen_tcp.close(listen)
+    Client.stop(c)
+
+    # RTU slave bad CRC frame emits server:request:stop with :ecrc
+    bus = "slave_ecrc_telem_#{System.unique_integer([:positive])}"
+    tty = "virtual:#{bus}"
+    {:ok, slave} = Slave.start_link(tty: tty, model: @model)
+    send(slave, {:circuits_uart, tty, {:error, :ecrc, <<1, 3, 0, 0, 0, 1, 0, 0>>}})
+
+    assert_receive {:telemetry, [:modbuv, :server, :request, :stop], _,
+                    %{
+                      transport: :rtu,
+                      role: :slave,
+                      tty: ^tty,
+                      slave: 1,
+                      fc: 3,
+                      result: :error,
+                      reason: :ecrc
+                    }},
+                   500
+
+    Slave.stop(slave)
+  end
 end

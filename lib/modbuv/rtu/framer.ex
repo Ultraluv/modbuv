@@ -104,6 +104,18 @@ defmodule Modbuv.Rtu.Framer do
           :more
         end
 
+      :error when fc in [15, 16] ->
+        if byte_size(buffer) >= 7 do
+          <<_slave, _fc, _address::16, _count::16, byte_count, _::binary>> = buffer
+          total = 9 + byte_count
+
+          if total <= 256,
+            do: {:ok, total},
+            else: :error
+        else
+          :more
+        end
+
       :error ->
         {:ok, 8}
     end

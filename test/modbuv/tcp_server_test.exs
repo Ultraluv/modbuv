@@ -563,4 +563,38 @@ defmodule Modbuv.TcpServerTest do
     assert {:error, {:invalid_read_registers, :not_a_fun}} =
              Server.start_link(port: 0, model: @model, read_registers: :not_a_fun)
   end
+
+  test "set_fc_map with mode: :replace revokes writes immediately for both existing and new connections" do
+    {:ok, pid, port} = start_server()
+
+    {:ok, existing} =
+      Modbuv.Tcp.Client.start_link(ip: {127, 0, 0, 1}, tcp_port: port, timeout: 1_000)
+
+    assert :ok = Modbuv.Tcp.Client.connect(existing)
+
+    # Before revocation, FC06 write succeeds on existing connection
+    assert :ok = Modbuv.Tcp.Client.request(existing, {1, {6, :w, :reg}, 0, 55})
+    assert :ok = Modbuv.Tcp.Client.confirmation(existing)
+
+    # Synchronously switch to read-only whitelist
+    assert :ok = Server.set_fc_map(pid, %{3 => {:r, :reg, :hr}}, mode: :replace)
+
+    # Existing connection immediately gets :efun (0x01) on FC06
+    assert :ok = Modbuv.Tcp.Client.request(existing, {1, {6, :w, :reg}, 0, 99})
+    assert {:error, :efun} = Modbuv.Tcp.Client.confirmation(existing)
+
+    # Newly connected client also immediately sees read-only whitelist
+    {:ok, newer} =
+      Modbuv.Tcp.Client.start_link(ip: {127, 0, 0, 1}, tcp_port: port, timeout: 1_000)
+
+    assert :ok = Modbuv.Tcp.Client.connect(newer)
+    assert :ok = Modbuv.Tcp.Client.request(newer, {1, {6, :w, :reg}, 0, 88})
+    assert {:error, :efun} = Modbuv.Tcp.Client.confirmation(newer)
+    assert :ok = Modbuv.Tcp.Client.request(newer, {1, {3, :r, :reg}, 0, 1})
+    assert {:ok, [55]} = Modbuv.Tcp.Client.confirmation(newer)
+
+    Modbuv.Tcp.Client.stop(existing)
+    Modbuv.Tcp.Client.stop(newer)
+    Server.stop(pid)
+  end
 end

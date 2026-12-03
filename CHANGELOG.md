@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.12 - 2026-12-03
+
+### Features & Fixes
+- **RTU Slave Live Register Read Callback (`read_registers`)**: Added the same optional `:read_registers` 1-arity callback to `Modbuv.Rtu.Slave.start_link/2` as `Modbuv.Tcp.Server` for serving live snapshot FC03/FC04 reads with full return validation, `0x02`/`0x04` exception mapping, and error isolation.
+- **RTU Slave Framing, Broadcast & Configure Hardening**:
+  - Decoupled standard FC15/FC16 multi-write framing in `Modbuv.Rtu.Framer` from the execution whitelist so read-only slaves frame incoming FC15/FC16 requests and reply `0x01` (`:efun`) instead of dropping on CRC mismatch.
+  - Implemented RTU Slave broadcast write (`slave = 0`) fan-out across all hosted unicast units while keeping the bus silent.
+  - Checked `transport.configure/2` result in `Slave.set_fc_map/3` so configure failures return `{:error, reason}` and preserve the previous `fc_map`.
+  - Emitted `[:modbuv, :server, :request, :stop]` on RTU Slave `:ecrc` bad-frame drops.
+- **RTU Master Async Generation Isolation**: Added `generation` and `req_ref` to `Modbuv.Rtu.Master`, settling inflight active requests on `close/1` and `configure/2`, ignoring stale async completions, and adding optional `:retry_quiet_ms`.
+- **TCP Client Active/Passive Hardening**: Skipped occupied `transid`s on wraparound with configurable `:max_inflight` (`:busy` protection), validated response `unit`/`fc` before removing pending requests, notified `d_pid` per inflight request on disconnect, emitted `:cancelled` Telemetry stops on `flush/1`, and enforced MBAP `length in 2..254` on passive reads.
+- **TCP Server Synchronous `set_fc_map/3`**: Backed `Modbuv.Tcp.Server` `fc_map` with a `:protected` `read_concurrency: true` ETS table so runtime whitelist updates take effect immediately for both existing and newly accepted connections.
+- **VirtualBus Link-Down Detection**: Monitored `VirtualBus` in `Transport.Virtual` and returned `{:error, :closed}` from `VirtualBus.broadcast/3` / `read/2` when the bus stops, enabling fast failure and clean recovery after reopen.
+
 ## 0.1.11 - 2026-12-03
 
 ### Features & Fixes

@@ -16,12 +16,19 @@ defmodule Modbuv.Rtu.Master do
             transport: Transport.UART,
             timeout: 5_000,
             turnaround_delay: 0,
+            retry_quiet_ms: 0,
             uart_opts: [],
             status: :closed,
+            generation: 0,
             cmd: nil,
-            last_cmd: nil
+            req_ref: nil,
+            req_started_at: nil,
+            req_meta: nil,
+            task_pid: nil,
+            last_cmd: nil,
+            last_timed_out_at: nil
 
-  @doc "Starts the RTU master GenServer. `params` must include `:tty` and may include `:active`, `:timeout`, `:turnaround_delay`, `:uart_opts`, and `:transport`."
+  @doc "Starts the RTU master GenServer. `params` must include `:tty` and may include `:active`, `:timeout`, `:turnaround_delay`, `:retry_quiet_ms`, `:uart_opts`, and `:transport`."
   @spec start_link(keyword(), keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(params, gen_opts \\ []) do
     GenServer.start_link(__MODULE__, {params, self()}, gen_opts)
@@ -64,6 +71,7 @@ defmodule Modbuv.Rtu.Master do
     tty = Keyword.fetch!(params, :tty)
     timeout = Keyword.get(params, :timeout, 5_000)
     turnaround_delay = Keyword.get(params, :turnaround_delay, 0)
+    retry_quiet_ms = Keyword.get(params, :retry_quiet_ms, 0)
     uart_opts = Keyword.get(params, :uart_opts, speed: 115_200)
     parent_pid = if active, do: parent_pid
 
@@ -79,6 +87,7 @@ defmodule Modbuv.Rtu.Master do
       transport: transport,
       timeout: timeout,
       turnaround_delay: turnaround_delay,
+      retry_quiet_ms: retry_quiet_ms,
       uart_opts: uart_opts,
       status: status
     }
@@ -95,12 +104,29 @@ defmodule Modbuv.Rtu.Master do
 
   def handle_call(:open, _from, %__MODULE__{} = state) do
     {:reply, :ok,
-     %{state | status: open_uart(state.transport, state.uart_pid, state.tty, state.uart_opts)}}
+     %{
+       state
+       | status: open_uart(state.transport, state.uart_pid, state.tty, state.uart_opts),
+         generation: state.generation + 1
+     }}
   end
 
   def handle_call(:close, _from, %__MODULE__{} = state) do
+    state = abort_inflight(state, {:error, :closed})
     state.transport.close(state.uart_pid)
-    {:reply, :ok, %{state | status: :closed, cmd: nil, last_cmd: nil}}
+
+    {:reply, :ok,
+     %{
+       state
+       | status: :closed,
+         generation: state.generation + 1,
+         cmd: nil,
+         req_ref: nil,
+         req_started_at: nil,
+         req_meta: nil,
+         task_pid: nil,
+         last_cmd: nil
+     }}
   end
 
   def handle_call({:request, _frame, _adu}, _from, %__MODULE__{status: :closed} = state) do
@@ -113,6 +139,7 @@ defmodule Modbuv.Rtu.Master do
   end
 
   def handle_call({:request, frame, adu}, _from, %__MODULE__{} = state) do
+    maybe_wait_retry_quiet(state)
     metadata = Telemetry.request_metadata(:rtu, :master, mode(state), frame, %{tty: state.tty})
     started = Telemetry.start(metadata)
 
@@ -121,20 +148,29 @@ defmodule Modbuv.Rtu.Master do
       cond do
         broadcast?(frame) and state.active and state.turnaround_delay > 0 ->
           master = self()
+          gen = state.generation
+          req_ref = make_ref()
           delay = state.turnaround_delay
 
-          Task.start_link(fn ->
-            Process.sleep(delay)
+          {:ok, task_pid} =
+            Task.start(fn ->
+              Process.sleep(delay)
 
-            Telemetry.stop(metadata, started, :ok,
-              stage: :response,
-              measurements: %{crc_errors: 0, dropped_bytes: 0}
-            )
+              send(
+                master,
+                {:async_done, gen, req_ref, frame, :ok, %{crc_errors: 0, dropped_bytes: 0}}
+              )
+            end)
 
-            send(master, {:async_done, frame, :ok})
-          end)
-
-          {:reply, :ok, %{state | cmd: frame}}
+          {:reply, :ok,
+           %{
+             state
+             | cmd: frame,
+               req_ref: req_ref,
+               req_started_at: started,
+               req_meta: metadata,
+               task_pid: task_pid
+           }}
 
         broadcast?(frame) ->
           if state.turnaround_delay > 0, do: Process.sleep(state.turnaround_delay)
@@ -145,28 +181,42 @@ defmodule Modbuv.Rtu.Master do
           )
 
           if state.active, do: notify(state.parent_pid, frame, :ok)
-          {:reply, :ok, %{state | cmd: nil, last_cmd: frame}}
+          {:reply, :ok, %{state | cmd: nil, last_cmd: frame, last_timed_out_at: nil}}
 
         state.active ->
           master = self()
+          gen = state.generation
+          req_ref = make_ref()
           uart_pid = state.uart_pid
           transport = state.transport
           timeout = state.timeout
 
-          Task.start_link(fn ->
-            {result, stats} = read_reply_with_stats(transport, uart_pid, frame, timeout)
-            Telemetry.stop(metadata, started, result, stage: :response, measurements: stats)
-            send(master, {:async_done, frame, result})
-          end)
+          {:ok, task_pid} =
+            Task.start(fn ->
+              {result, stats} = read_reply_with_stats(transport, uart_pid, frame, timeout)
+              send(master, {:async_done, gen, req_ref, frame, result, stats})
+            end)
 
-          {:reply, :ok, %{state | cmd: frame}}
+          {:reply, :ok,
+           %{
+             state
+             | cmd: frame,
+               req_ref: req_ref,
+               req_started_at: started,
+               req_meta: metadata,
+               task_pid: task_pid
+           }}
 
         true ->
           {result, stats} =
             read_reply_with_stats(state.transport, state.uart_pid, frame, state.timeout)
 
           Telemetry.stop(metadata, started, result, stage: :response, measurements: stats)
-          {:reply, result, %{state | cmd: nil, last_cmd: frame}}
+
+          timed_out_at =
+            if result == {:error, :timeout}, do: System.monotonic_time(:millisecond), else: nil
+
+          {:reply, result, %{state | cmd: nil, last_cmd: frame, last_timed_out_at: timed_out_at}}
       end
     else
       {:error, reason} ->
@@ -186,6 +236,7 @@ defmodule Modbuv.Rtu.Master do
   end
 
   def handle_call({:configure, params}, {caller, _ref}, %__MODULE__{} = state) do
+    state = abort_inflight(state, {:error, :closed})
     state.transport.close(state.uart_pid)
     state.transport.stop(state.uart_pid)
 
@@ -193,6 +244,7 @@ defmodule Modbuv.Rtu.Master do
     tty = params[:tty] || state.tty
     timeout = params[:timeout] || state.timeout
     turnaround_delay = Keyword.get(params, :turnaround_delay, state.turnaround_delay)
+    retry_quiet_ms = Keyword.get(params, :retry_quiet_ms, state.retry_quiet_ms)
     uart_opts = params[:uart_opts] || state.uart_opts
     parent_pid = if active and state.parent_pid == nil, do: caller, else: state.parent_pid
 
@@ -209,29 +261,94 @@ defmodule Modbuv.Rtu.Master do
         transport: transport,
         timeout: timeout,
         turnaround_delay: turnaround_delay,
+        retry_quiet_ms: retry_quiet_ms,
         uart_opts: uart_opts,
         status: status,
+        generation: state.generation + 1,
         cmd: nil,
-        last_cmd: nil
+        req_ref: nil,
+        req_started_at: nil,
+        req_meta: nil,
+        task_pid: nil,
+        last_cmd: nil,
+        last_timed_out_at: nil
     }
 
     {:reply, :ok, new_state}
   end
 
   @impl true
-  def handle_info({:async_done, frame, result}, %__MODULE__{} = state) do
+  def handle_info(
+        {:async_done, gen, req_ref, frame, result, stats},
+        %__MODULE__{generation: gen, req_ref: req_ref} = state
+      ) do
+    if state.req_started_at != nil do
+      Telemetry.stop(state.req_meta, state.req_started_at, result,
+        stage: :response,
+        measurements: stats
+      )
+    end
+
     notify(state.parent_pid, frame, result)
-    {:noreply, %{state | cmd: nil, last_cmd: frame}}
+
+    timed_out_at =
+      if result == {:error, :timeout}, do: System.monotonic_time(:millisecond), else: nil
+
+    {:noreply,
+     %{
+       state
+       | cmd: nil,
+         req_ref: nil,
+         req_started_at: nil,
+         req_meta: nil,
+         task_pid: nil,
+         last_cmd: frame,
+         last_timed_out_at: timed_out_at
+     }}
+  end
+
+  def handle_info({:async_done, _old_gen, _old_ref, _frame, _result, _stats}, state) do
+    {:noreply, state}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
 
   @impl true
   def terminate(_reason, %__MODULE__{} = state) do
+    _ = abort_inflight(state, {:error, :closed})
     state.transport.close(state.uart_pid)
     state.transport.stop(state.uart_pid)
     :ok
   end
+
+  defp abort_inflight(%__MODULE__{cmd: nil} = state, _result), do: state
+
+  defp abort_inflight(%__MODULE__{} = state, result) do
+    if is_pid(state.task_pid) and Process.alive?(state.task_pid) do
+      Process.exit(state.task_pid, :kill)
+    end
+
+    if state.req_started_at != nil do
+      Telemetry.stop(state.req_meta, state.req_started_at, result,
+        stage: :response,
+        measurements: %{crc_errors: 0, dropped_bytes: 0}
+      )
+    end
+
+    if state.active do
+      notify(state.parent_pid, state.cmd, result)
+    end
+
+    %{state | cmd: nil, req_ref: nil, req_started_at: nil, req_meta: nil, task_pid: nil}
+  end
+
+  defp maybe_wait_retry_quiet(%__MODULE__{retry_quiet_ms: quiet, last_timed_out_at: ts})
+       when is_integer(quiet) and quiet > 0 and is_integer(ts) do
+    elapsed = System.monotonic_time(:millisecond) - ts
+    if elapsed < quiet, do: Process.sleep(quiet - elapsed)
+  end
+
+  defp maybe_wait_retry_quiet(_state), do: :ok
 
   defp read_reply(transport, uart_pid, frame, timeout) do
     {result, _stats} = read_reply_with_stats(transport, uart_pid, frame, timeout)

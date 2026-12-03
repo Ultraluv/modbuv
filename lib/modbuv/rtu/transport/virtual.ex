@@ -15,6 +15,7 @@ defmodule Modbuv.Rtu.Transport.Virtual do
   defstruct owner: nil,
             tty: "virtual",
             bus: nil,
+            bus_monitor: nil,
             active: false,
             framing: nil,
             framing_state: nil,
@@ -75,22 +76,26 @@ defmodule Modbuv.Rtu.Transport.Virtual do
     active = Keyword.get(opts, :active, false)
     {framing_mod, framing_state} = init_framing(opts[:framing])
 
-    case VirtualBus.attach(bus, self()) do
-      :ok ->
-        new_state = %__MODULE__{
-          state
-          | owner: caller,
-            tty: tty,
-            bus: bus,
-            active: active,
-            framing: framing_mod,
-            framing_state: framing_state,
-            rx_buffer: <<>>,
-            waiting_reader: nil
-        }
+    with {:ok, bus_pid} <- VirtualBus.get_or_start(bus),
+         :ok <- VirtualBus.attach(bus_pid, self()) do
+      if is_reference(state.bus_monitor), do: Process.demonitor(state.bus_monitor, [:flush])
+      mon_ref = Process.monitor(bus_pid)
 
-        {:reply, :ok, new_state}
+      new_state = %__MODULE__{
+        state
+        | owner: caller,
+          tty: tty,
+          bus: bus_pid,
+          bus_monitor: mon_ref,
+          active: active,
+          framing: framing_mod,
+          framing_state: framing_state,
+          rx_buffer: <<>>,
+          waiting_reader: nil
+      }
 
+      {:reply, :ok, new_state}
+    else
       {:error, reason} ->
         {:reply, {:error, reason}, state}
     end
@@ -98,17 +103,26 @@ defmodule Modbuv.Rtu.Transport.Virtual do
 
   def handle_call(:close, _from, %__MODULE__{} = state) do
     if state.bus, do: VirtualBus.detach(state.bus, self())
+    if is_reference(state.bus_monitor), do: Process.demonitor(state.bus_monitor, [:flush])
     cancel_waiting_reader(state)
-    {:reply, :ok, %__MODULE__{state | bus: nil, rx_buffer: <<>>, waiting_reader: nil}}
+
+    {:reply, :ok,
+     %__MODULE__{state | bus: nil, bus_monitor: nil, rx_buffer: <<>>, waiting_reader: nil}}
   end
 
   def handle_call({:write, data}, _from, state) do
     if state.bus do
-      VirtualBus.broadcast(state.bus, self(), data)
-      {:reply, :ok, state}
+      case VirtualBus.broadcast(state.bus, self(), data) do
+        :ok -> {:reply, :ok, state}
+        {:error, reason} -> {:reply, {:error, reason}, %{state | bus: nil, bus_monitor: nil}}
+      end
     else
       {:reply, {:error, :closed}, state}
     end
+  end
+
+  def handle_call({:read, _timeout}, _from, %__MODULE__{bus: nil, rx_buffer: <<>>} = state) do
+    {:reply, {:error, :closed}, state}
   end
 
   def handle_call({:read, timeout}, from, state) do
@@ -184,6 +198,19 @@ defmodule Modbuv.Rtu.Transport.Virtual do
       _ ->
         {:noreply, state}
     end
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %__MODULE__{bus_monitor: ref} = state) do
+    case state.waiting_reader do
+      {from, _r, timer} ->
+        if is_reference(timer), do: Process.cancel_timer(timer)
+        GenServer.reply(from, {:error, :closed})
+
+      nil ->
+        :ok
+    end
+
+    {:noreply, %{state | bus: nil, bus_monitor: nil, waiting_reader: nil}}
   end
 
   def handle_info(_other, state), do: {:noreply, state}

@@ -26,7 +26,8 @@ defmodule Modbuv.Tcp.Server.Handler do
       socket: socket,
       model_pid: opts.model_pid,
       parent_pid: opts.parent_pid,
-      fc_map: opts.fc_map,
+      fc_map: Map.get(opts, :fc_map),
+      fc_map_table: Map.get(opts, :fc_map_table),
       timeout: Map.get(opts, :timeout, :infinity),
       read_registers: Map.get(opts, :read_registers),
       unknown_unit: Map.get(opts, :unknown_unit, :ignore),
@@ -71,11 +72,12 @@ defmodule Modbuv.Tcp.Server.Handler do
     started = System.monotonic_time()
     <<transid::16, _::binary>> = adu
     unit = :binary.at(adu, 6)
+    fc_map = current_fc_map(state)
 
     if known_slave?(state.model_pid, unit) do
-      case Tcp.parse_req(adu, state.fc_map) do
+      case Tcp.parse_req(adu, fc_map) do
         {:ok, frame, _transid} ->
-          process_frame(frame, transid, started, state)
+          process_frame(frame, transid, started, fc_map, state)
 
         {:error, reason, fc} ->
           if is_integer(fc) and fc in 1..127 do
@@ -139,6 +141,7 @@ defmodule Modbuv.Tcp.Server.Handler do
          {unit, {fc, direction, width}, address, argument} = frame,
          transid,
          started,
+         fc_map,
          state
        ) do
     meta = %{
@@ -151,7 +154,7 @@ defmodule Modbuv.Tcp.Server.Handler do
       transaction_id: transid
     }
 
-    case FcMap.lookup(state.fc_map, fc) do
+    case FcMap.lookup(fc_map, fc) do
       {:ok, entry} ->
         region = region(entry)
 
@@ -299,6 +302,15 @@ defmodule Modbuv.Tcp.Server.Handler do
   defp known_slave?(model_pid, unit) do
     model_pid |> Shared.state() |> Map.has_key?(unit)
   end
+
+  defp current_fc_map(%{fc_map_table: table}) when not is_nil(table) do
+    case :ets.lookup(table, :fc_map) do
+      [{:fc_map, fc_map}] -> fc_map
+      [] -> %{}
+    end
+  end
+
+  defp current_fc_map(%{fc_map: fc_map}), do: fc_map
 
   defp send_exception(socket, unit, fc, reason, transid) do
     :gen_tcp.send(socket, Tcp.pack_exception(unit, fc, reason, transid))

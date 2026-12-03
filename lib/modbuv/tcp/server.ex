@@ -93,19 +93,21 @@ defmodule Modbuv.Tcp.Server do
       Telemetry.server_listen_stop(resolved_ip, actual_port, fc_map_mode, started, :ok)
       {:ok, model_pid} = Shared.start_link(model)
       {:ok, sup} = Supervisor.start_link(sup_opts)
-      server_pid = self()
+      fc_map_table = :ets.new(:modbuv_tcp_fc_map, [:set, :protected, read_concurrency: true])
+      :ets.insert(fc_map_table, {:fc_map, fc_map})
 
       handler_opts = %{
         model_pid: model_pid,
         parent_pid: parent_pid,
         timeout: idle_timeout,
         read_registers: read_registers,
-        unknown_unit: unknown_unit
+        unknown_unit: unknown_unit,
+        fc_map_table: fc_map_table
       }
 
       {:ok, acceptor} =
         Task.start_link(fn ->
-          accept_loop(listen, sup, server_pid, fc_map, handler_opts)
+          accept_loop(listen, sup, handler_opts)
         end)
 
       state = %{
@@ -117,6 +119,7 @@ defmodule Modbuv.Tcp.Server do
         model_pid: model_pid,
         parent_pid: parent_pid,
         fc_map: fc_map,
+        fc_map_table: fc_map_table,
         timeout: timeout,
         idle_timeout: idle_timeout,
         read_registers: read_registers,
@@ -169,11 +172,7 @@ defmodule Modbuv.Tcp.Server do
   def handle_call({:set_fc_map, overrides, mode}, _from, state) do
     case FcMap.build(overrides, mode, state.fc_map) do
       {:ok, new_fc_map} ->
-        for {_id, child_pid, _type, _modules} <- DynamicSupervisor.which_children(state.sup),
-            is_pid(child_pid) do
-          send(child_pid, {:set_fc_map, new_fc_map})
-        end
-
+        :ets.insert(state.fc_map_table, {:fc_map, new_fc_map})
         {:reply, :ok, %{state | fc_map: new_fc_map}}
 
       {:error, reason} ->
@@ -192,22 +191,14 @@ defmodule Modbuv.Tcp.Server do
     Process.unlink(state.acceptor)
     Process.exit(state.acceptor, :kill)
     Shared.stop(state.model_pid)
+    if :ets.info(state.fc_map_table) != :undefined, do: :ets.delete(state.fc_map_table)
     :ok
   end
 
-  defp accept_loop(listen, sup, server_pid, current_fc_map, handler_opts) do
+  defp accept_loop(listen, sup, handler_opts) do
     case :gen_tcp.accept(listen) do
       {:ok, socket} ->
-        latest_fc_map =
-          try do
-            GenServer.call(server_pid, :get_fc_map, 1_000)
-          catch
-            _, _ -> current_fc_map
-          end
-
-        args = Map.put(handler_opts, :fc_map, latest_fc_map)
-
-        case DynamicSupervisor.start_child(sup, {Handler, {socket, args}}) do
+        case DynamicSupervisor.start_child(sup, {Handler, {socket, handler_opts}}) do
           {:ok, handler} ->
             case :gen_tcp.controlling_process(socket, handler) do
               :ok ->
@@ -222,13 +213,13 @@ defmodule Modbuv.Tcp.Server do
             :gen_tcp.close(socket)
         end
 
-        accept_loop(listen, sup, server_pid, latest_fc_map, handler_opts)
+        accept_loop(listen, sup, handler_opts)
 
       {:error, :closed} ->
         :ok
 
       {:error, _reason} ->
-        accept_loop(listen, sup, server_pid, current_fc_map, handler_opts)
+        accept_loop(listen, sup, handler_opts)
     end
   end
 

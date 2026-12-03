@@ -195,4 +195,153 @@ defmodule Modbuv.RtuVirtualTest do
     Master.stop(master)
     Slave.stop(slave)
   end
+
+  test "RTU slave supports live read_registers callback with error isolation", %{tty: tty} do
+    Process.flag(:trap_exit, true)
+    test_pid = self()
+
+    callback = fn req ->
+      send(test_pid, {:rtu_read_cb, req})
+
+      case {req.region, req.address} do
+        {:hr, 0} -> {:ok, [100, 200]}
+        {:ir, 10} -> {:ok, [300]}
+        {:hr, 1} -> {:error, :illegal_data_address}
+        {:hr, 2} -> {:error, :server_device_failure}
+        {:hr, 3} -> {:ok, [1, 2, 3]}
+        {:hr, 4} -> raise "rtu boom"
+      end
+    end
+
+    {:ok, slave} =
+      Slave.start_link(
+        tty: tty,
+        model: %{1 => %{{:hr, 2} => 999}},
+        fc_map_mode: :replace,
+        fc_map: %{3 => {:r, :reg, :hr}, 4 => {:r, :reg, :ir}},
+        read_registers: callback
+      )
+
+    {:ok, master} = Master.start_link(tty: tty, timeout: 1_000)
+
+    # FC03 & FC04 served via callback
+    assert {:ok, [100, 200]} = Master.request(master, {1, {3, :r, :reg}, 0, 2})
+
+    assert_receive {:rtu_read_cb,
+                    %{unit_id: 1, function_code: 3, region: :hr, address: 0, quantity: 2}},
+                   500
+
+    assert {:ok, [300]} = Master.request(master, {1, {4, :r, :reg}, 10, 1})
+
+    assert_receive {:rtu_read_cb,
+                    %{unit_id: 1, function_code: 4, region: :ir, address: 10, quantity: 1}},
+                   500
+
+    # Business errors, wrong length, and raised exception -> 0x02 / 0x04 without breaking slave
+    assert {:error, :eaddr} = Master.request(master, {1, {3, :r, :reg}, 1, 1})
+    assert {:error, :edevice} = Master.request(master, {1, {3, :r, :reg}, 2, 1})
+    assert {:error, :edevice} = Master.request(master, {1, {3, :r, :reg}, 3, 1})
+    assert {:error, :edevice} = Master.request(master, {1, {3, :r, :reg}, 4, 1})
+
+    # Subsequent valid read still works
+    assert {:ok, [100, 200]} = Master.request(master, {1, {3, :r, :reg}, 0, 2})
+
+    # Rejected by whitelist / bounds -> callback not invoked
+    assert {:error, :efun} = Master.request(master, {1, {6, :w, :reg}, 0, 99})
+    assert {:error, :eaddr} = Master.request(master, {1, {3, :r, :reg}, 65_535, 2})
+
+    Master.stop(master)
+    Slave.stop(slave)
+
+    assert {:error, {:invalid_read_registers, :bad}} =
+             Slave.start_link(tty: tty, model: %{1 => %{}}, read_registers: :bad)
+  end
+
+  test "RTU read-only whitelist frames FC16 multi-write and returns 0x01 (:efun) instead of timing out",
+       %{tty: tty} do
+    {:ok, slave} =
+      Slave.start_link(
+        tty: tty,
+        model: @model,
+        fc_map_mode: :replace,
+        fc_map: %{3 => {:r, :reg, :hr}, 4 => {:r, :reg, :ir}}
+      )
+
+    {:ok, master} = Master.start_link(tty: tty, timeout: 500)
+
+    # FC16 (multi-write) is framed cleanly by Rtu.Framer even though removed from whitelist -> returns :efun!
+    assert {:error, :efun} = Master.request(master, {1, {16, :w, :reg}, 0, [77, 88]})
+    assert {:ok, [10, 11]} = Master.request(master, {1, {3, :r, :reg}, 0, 2})
+
+    Master.stop(master)
+    Slave.stop(slave)
+  end
+
+  test "RTU broadcast write (slave 0) updates all hosted slave units silently", %{tty: tty} do
+    {:ok, slave} = Slave.start_link(tty: tty, model: @model)
+    {:ok, master} = Master.start_link(tty: tty, timeout: 500)
+
+    assert :ok = Master.request(master, {0, {6, :w, :reg}, 0, 777})
+    # Give the virtual bus cast a brief moment to be processed by slave
+    Process.sleep(30)
+
+    assert {:ok, [777, 11]} = Master.request(master, {1, {3, :r, :reg}, 0, 2})
+    assert {:ok, [777, 201]} = Master.request(master, {2, {3, :r, :reg}, 0, 2})
+
+    Master.stop(master)
+    Slave.stop(slave)
+  end
+
+  test "RTU master isolates stale async task completions across close/reopen via generation", %{
+    tty: tty
+  } do
+    {:ok, master} = Master.start_link(tty: tty, active: true, timeout: 1_000)
+
+    req1 = {1, {3, :r, :reg}, 0, 1}
+    assert :ok = Master.request(master, req1)
+    old_gen = Master.state(master).generation
+    old_ref = Master.state(master).req_ref
+
+    # Closing settles req1 immediately with {:error, :closed} and bumps generation
+    assert :ok = Master.close(master)
+    assert_receive {:modbuv_rtu, {:slave_error, ^req1, :closed}}, 500
+    assert Master.state(master).generation > old_gen
+
+    # Reopen and inject a stale :async_done from the old generation -> must be ignored
+    assert :ok = Master.open(master)
+
+    send(
+      master,
+      {:async_done, old_gen, old_ref, req1, {:ok, [999]}, %{crc_errors: 0, dropped_bytes: 0}}
+    )
+
+    refute_receive {:modbuv_rtu, {:slave_response, ^req1, _}}, 100
+
+    Master.stop(master)
+  end
+
+  test "virtual bus stop surfaces {:error, :closed} and recovers after reopen", %{tty: tty} do
+    bus_str = String.replace_prefix(tty, "virtual:", "")
+    {:ok, slave} = Slave.start_link(tty: tty, model: @model)
+    {:ok, master} = Master.start_link(tty: tty, timeout: 1_000)
+
+    assert {:ok, [10, 11]} = Master.request(master, {1, {3, :r, :reg}, 0, 2})
+
+    # Kill the virtual bus process
+    {:ok, bus_pid} = Modbuv.Rtu.VirtualBus.get_or_start(bus_str)
+    Process.exit(bus_pid, :kill)
+    Process.sleep(30)
+
+    # Next request fails fast with {:error, :closed} instead of blocking until timeout
+    assert {:error, :closed} = Master.request(master, {1, {3, :r, :reg}, 0, 2})
+
+    # Restart slave and reconfigure master to recover on a freshly started bus
+    Slave.stop(slave)
+    {:ok, slave2} = Slave.start_link(tty: tty, model: @model)
+    :ok = Master.configure(master, tty: tty)
+    assert {:ok, [10, 11]} = Master.request(master, {1, {3, :r, :reg}, 0, 2})
+
+    Master.stop(master)
+    Slave.stop(slave2)
+  end
 end

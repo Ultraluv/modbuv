@@ -15,6 +15,7 @@ defmodule Modbuv.Tcp.Client do
             active: false,
             d_pid: nil,
             connection_id: nil,
+            max_inflight: 65_535,
             socket: nil,
             status: :closed,
             transid: 0,
@@ -26,7 +27,7 @@ defmodule Modbuv.Tcp.Client do
             pending_started: %{},
             buffer: <<>>
 
-  @doc "Starts the TCP client GenServer. `params` accepts `:ip`, `:tcp_port`, `:timeout`, `:active`, `:d_pid`, and `:connection_id`; `gen_opts` are passed to `GenServer.start_link/3`."
+  @doc "Starts the TCP client GenServer. `params` accepts `:ip`, `:tcp_port`, `:timeout`, `:active`, `:d_pid`, `:connection_id`, and `:max_inflight`; `gen_opts` are passed to `GenServer.start_link/3`."
   @spec start_link(keyword(), keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(params, gen_opts \\ []) do
     GenServer.start_link(__MODULE__, params, gen_opts)
@@ -72,7 +73,8 @@ defmodule Modbuv.Tcp.Client do
       timeout: Keyword.get(params, :timeout, 5_000),
       active: Keyword.get(params, :active, false),
       d_pid: Keyword.get(params, :d_pid),
-      connection_id: Keyword.get(params, :connection_id, self())
+      connection_id: Keyword.get(params, :connection_id, self()),
+      max_inflight: Keyword.get(params, :max_inflight, 65_535)
     }
 
     {:ok, state}
@@ -87,7 +89,8 @@ defmodule Modbuv.Tcp.Client do
         timeout: Keyword.get(params, :timeout, state.timeout),
         active: Keyword.get(params, :active, state.active),
         d_pid: Keyword.get(params, :d_pid, state.d_pid),
-        connection_id: Keyword.get(params, :connection_id, state.connection_id)
+        connection_id: Keyword.get(params, :connection_id, state.connection_id),
+        max_inflight: Keyword.get(params, :max_inflight, state.max_inflight)
     }
 
     {:reply, :ok, new_state}
@@ -138,54 +141,59 @@ defmodule Modbuv.Tcp.Client do
   end
 
   def handle_call({:request, frame}, _from, state) do
-    sent = state.transid
-    adu = Tcp.pack_req(frame, sent)
-    req_mode = if state.active, do: :active, else: :passive
+    case allocate_transid(state) do
+      {:error, :busy} ->
+        {:reply, {:error, :busy}, state}
 
-    meta =
-      Telemetry.request_metadata(:tcp, :client, req_mode, frame, %{
-        connection_id: state.connection_id,
-        transaction_id: sent
-      })
+      {:ok, sent} ->
+        adu = Tcp.pack_req(frame, sent)
+        req_mode = if state.active, do: :active, else: :passive
 
-    started = Telemetry.start(meta)
+        meta =
+          Telemetry.request_metadata(:tcp, :client, req_mode, frame, %{
+            connection_id: state.connection_id,
+            transaction_id: sent
+          })
 
-    case :gen_tcp.send(state.socket, adu) do
-      :ok ->
-        if state.active do
-          timer_ref =
-            if is_integer(state.timeout) and state.timeout > 0 do
-              Process.send_after(self(), {:active_timeout, sent}, state.timeout)
+        started = Telemetry.start(meta)
+
+        case :gen_tcp.send(state.socket, adu) do
+          :ok ->
+            if state.active do
+              timer_ref =
+                if is_integer(state.timeout) and state.timeout > 0 do
+                  Process.send_after(self(), {:active_timeout, sent}, state.timeout)
+                else
+                  nil
+                end
+
+              pending = Map.put(state.pending_msg, sent, frame)
+              pending_started = Map.put(state.pending_started, sent, {started, meta, timer_ref})
+
+              new_state = %{
+                state
+                | pending_msg: pending,
+                  pending_started: pending_started,
+                  transid: next_transid(sent)
+              }
+
+              {:reply, :ok, new_state}
             else
-              nil
+              {:reply, :ok,
+               %{
+                 state
+                 | cmd: frame,
+                   sent_transid: sent,
+                   transid: next_transid(sent),
+                   req_started_at: started,
+                   req_meta: meta
+               }}
             end
 
-          pending = Map.put(state.pending_msg, sent, frame)
-          pending_started = Map.put(state.pending_started, sent, {started, meta, timer_ref})
-
-          new_state = %{
-            state
-            | pending_msg: pending,
-              pending_started: pending_started,
-              transid: next_transid(sent)
-          }
-
-          {:reply, :ok, new_state}
-        else
-          {:reply, :ok,
-           %{
-             state
-             | cmd: frame,
-               sent_transid: sent,
-               transid: next_transid(sent),
-               req_started_at: started,
-               req_meta: meta
-           }}
+          {:error, reason} ->
+            Telemetry.stop(meta, started, {:error, reason}, stage: :send)
+            {:reply, {:error, reason}, close_socket(state, {:send_error, reason})}
         end
-
-      {:error, reason} ->
-        Telemetry.stop(meta, started, {:error, reason}, stage: :send)
-        {:reply, {:error, reason}, close_socket(state, {:send_error, reason})}
     end
   end
 
@@ -207,8 +215,9 @@ defmodule Modbuv.Tcp.Client do
   end
 
   def handle_call(:flush, _from, state) do
-    Enum.each(state.pending_started, fn {_transid, {_started, _meta, timer_ref}} ->
+    Enum.each(state.pending_started, fn {_transid, {started, meta, timer_ref}} ->
       cancel_timer(timer_ref)
+      Telemetry.stop(meta, started, {:error, :cancelled}, stage: :response)
     end)
 
     {:reply, {:ok, state.pending_msg}, %{state | pending_msg: %{}, pending_started: %{}}}
@@ -264,32 +273,47 @@ defmodule Modbuv.Tcp.Client do
   defp process_adu(adu, state) do
     <<transid::16, _::binary>> = adu
 
-    case Map.pop(state.pending_msg, transid) do
-      {nil, _pending_msg} ->
+    case Map.fetch(state.pending_msg, transid) do
+      :error ->
         state
 
-      {frame, new_pending_msg} ->
-        result = Tcp.parse_res(frame, adu)
-        {entry, new_pending_started} = Map.pop(state.pending_started, transid)
+      {:ok, frame} ->
+        if response_matches_frame?(frame, adu) do
+          result = Tcp.parse_res(frame, adu)
+          new_pending_msg = Map.delete(state.pending_msg, transid)
+          {entry, new_pending_started} = Map.pop(state.pending_started, transid)
 
-        case entry do
-          {started, meta, timer_ref} ->
-            cancel_timer(timer_ref)
-            Telemetry.stop(meta, started, result, stage: :response)
+          case entry do
+            {started, meta, timer_ref} ->
+              cancel_timer(timer_ref)
+              Telemetry.stop(meta, started, result, stage: :response)
 
-          nil ->
-            :ok
-        end
+            nil ->
+              :ok
+          end
 
-        send(state.d_pid, {:modbuv_tcp, frame, result})
+          if is_pid(state.d_pid), do: send(state.d_pid, {:modbuv_tcp, frame, result})
 
-        %{
+          %{
+            state
+            | pending_msg: new_pending_msg,
+              pending_started: new_pending_started
+          }
+        else
           state
-          | pending_msg: new_pending_msg,
-            pending_started: new_pending_started
-        }
+        end
     end
   end
+
+  defp response_matches_frame?(
+         {slave, {fc, _dir, _width}, _addr, _arg},
+         <<_transid::16, 0::16, length::16, unit::8, got_fc::8, _rest::binary>>
+       )
+       when length in 2..254 do
+    unit == slave and (got_fc == fc or got_fc == fc + 0x80)
+  end
+
+  defp response_matches_frame?(_frame, _adu), do: false
 
   defp finish_passive(%__MODULE__{req_started_at: nil} = state, _result) do
     %{state | cmd: nil, sent_transid: nil, req_started_at: nil, req_meta: nil}
@@ -320,7 +344,7 @@ defmodule Modbuv.Tcp.Client do
     else
       case :gen_tcp.recv(state.socket, 6, remaining) do
         {:ok, <<transid::16, protocol::16, length::16>>}
-        when protocol == 0 and length >= 2 and transid == state.sent_transid ->
+        when protocol == 0 and length in 2..254 and transid == state.sent_transid ->
           body_remaining = time_remaining(deadline)
 
           case :gen_tcp.recv(state.socket, length, body_remaining) do
@@ -345,7 +369,7 @@ defmodule Modbuv.Tcp.Client do
           end
 
         {:ok, <<transid::16, protocol::16, length::16>>}
-        when protocol == 0 and length >= 2 and transid != state.sent_transid ->
+        when protocol == 0 and length in 2..254 and transid != state.sent_transid ->
           # Stale response from a previously timed-out request.
           # Drain the stale body to keep the stream aligned, then continue waiting for current transid.
           body_remaining = time_remaining(deadline)
@@ -393,6 +417,31 @@ defmodule Modbuv.Tcp.Client do
   defp next_transid(transid) when transid + 1 > 0xFFFF, do: 0
   defp next_transid(transid), do: transid + 1
 
+  defp allocate_transid(%__MODULE__{active: false, transid: tid}), do: {:ok, tid}
+
+  defp allocate_transid(%__MODULE__{
+         active: true,
+         transid: start_tid,
+         pending_msg: pending,
+         max_inflight: max_inflight
+       }) do
+    if map_size(pending) >= max_inflight or map_size(pending) >= 65_536 do
+      {:error, :busy}
+    else
+      find_free_transid(start_tid, pending, 0)
+    end
+  end
+
+  defp find_free_transid(_tid, _pending, 65_536), do: {:error, :busy}
+
+  defp find_free_transid(tid, pending, attempts) do
+    if Map.has_key?(pending, tid) do
+      find_free_transid(next_transid(tid), pending, attempts + 1)
+    else
+      {:ok, tid}
+    end
+  end
+
   defp conn_meta(%__MODULE__{} = state) do
     %{
       transport: :tcp,
@@ -427,9 +476,16 @@ defmodule Modbuv.Tcp.Client do
       Telemetry.stop(state.req_meta, state.req_started_at, inflight_result, stage: :response)
     end
 
-    Enum.each(state.pending_started, fn {_transid, {started, meta, timer_ref}} ->
+    Enum.each(state.pending_started, fn {transid, {started, meta, timer_ref}} ->
       cancel_timer(timer_ref)
       Telemetry.stop(meta, started, inflight_result, stage: :response)
+
+      if is_pid(state.d_pid) do
+        case Map.fetch(state.pending_msg, transid) do
+          {:ok, frame} -> send(state.d_pid, {:modbuv_tcp, frame, inflight_result})
+          :error -> :ok
+        end
+      end
     end)
 
     :gen_tcp.close(state.socket)
