@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.11 - 2026-12-03
+
+### Features & Fixes
+- **TCP Server Live Register Read Callback (`read_registers`)**: Added optional `:read_registers` 1-arity callback to `Modbuv.Tcp.Server.start_link/2` for serving live snapshot FC03/FC04 reads once per request without pre-populating register addresses in the in-memory model. Validates return shape/values, maps `:illegal_data_address` → `0x02` (`:eaddr`), `:server_device_failure` / invalid returns / exceptions → `0x04` (`:edevice`), and keeps the TCP connection alive after callback errors.
+- **FC03 / FC04 Range Validation (Modbus V1.1b3 §6.3, §6.4)**: Enforced `1..125` register read quantity (`0x03` `:einval` for `0` or `> 125`) and 16-bit address space bounds (`address + quantity <= 65_536`, `0x02` `:eaddr` on overflow) prior to invoking callbacks or reading the model, on both TCP Server and RTU Slave.
+- **TCP Unknown Unit Policy (`unknown_unit`)**: Added optional `unknown_unit: :ignore | :gateway_target_failed_to_respond` (default `:ignore`) to `Modbuv.Tcp.Server`, returning `0x0B` (`:egtarg`) with preserved transaction ID, unit ID, and exception function code when enabled.
+
 ## 0.1.10 - 2026-12-03
 
 ### Improvements

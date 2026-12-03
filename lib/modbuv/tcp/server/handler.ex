@@ -28,6 +28,8 @@ defmodule Modbuv.Tcp.Server.Handler do
       parent_pid: opts.parent_pid,
       fc_map: opts.fc_map,
       timeout: Map.get(opts, :timeout, :infinity),
+      read_registers: Map.get(opts, :read_registers),
+      unknown_unit: Map.get(opts, :unknown_unit, :ignore),
       buffer: <<>>
     }
 
@@ -70,36 +72,71 @@ defmodule Modbuv.Tcp.Server.Handler do
     <<transid::16, _::binary>> = adu
     unit = :binary.at(adu, 6)
 
-    case Tcp.parse_req(adu, state.fc_map) do
-      {:ok, frame, _transid} ->
-        if known_slave?(state.model_pid, unit) do
+    if known_slave?(state.model_pid, unit) do
+      case Tcp.parse_req(adu, state.fc_map) do
+        {:ok, frame, _transid} ->
           process_frame(frame, transid, started, state)
-        end
 
-      {:error, reason, fc} ->
-        if is_integer(fc) and fc in 1..127 and known_slave?(state.model_pid, unit) do
-          send_exception(state.socket, unit, fc, reason, transid)
-          notify_exception(state.parent_pid, adu, unit, fc, reason, transid)
+        {:error, reason, fc} ->
+          if is_integer(fc) and fc in 1..127 do
+            send_exception(state.socket, unit, fc, reason, transid)
+            notify_exception(state.parent_pid, adu, unit, fc, reason, transid)
 
-          Telemetry.server_request_stop(
-            %{
-              transport: :tcp,
-              role: :server,
-              slave: unit,
-              fc: fc,
-              start_address: nil,
-              quantity: nil,
-              transaction_id: transid
-            },
-            started,
-            {:error, reason}
-          )
-        end
+            Telemetry.server_request_stop(
+              %{
+                transport: :tcp,
+                role: :server,
+                slave: unit,
+                fc: fc,
+                start_address: nil,
+                quantity: nil,
+                transaction_id: transid
+              },
+              started,
+              {:error, reason}
+            )
+          end
+      end
+    else
+      handle_unknown_unit(adu, unit, transid, started, state)
+    end
+  end
+
+  defp handle_unknown_unit(_adu, _unit, _transid, _started, %{unknown_unit: :ignore}), do: :ok
+
+  defp handle_unknown_unit(
+         adu,
+         unit,
+         transid,
+         started,
+         %{
+           unknown_unit: :gateway_target_failed_to_respond
+         } = state
+       ) do
+    fc = if byte_size(adu) >= 8, do: :binary.at(adu, 7), else: nil
+
+    if is_integer(fc) and fc in 1..127 do
+      send_exception(state.socket, unit, fc, :egtarg, transid)
+      notify_exception(state.parent_pid, adu, unit, fc, :egtarg, transid)
+
+      Telemetry.server_request_stop(
+        %{
+          transport: :tcp,
+          role: :server,
+          slave: unit,
+          fc: fc,
+          start_address: nil,
+          quantity: nil,
+          transaction_id: transid
+        },
+        started,
+        {:error, :egtarg}
+      )
     end
   end
 
   defp process_frame(
-         {unit, {fc, direction, _width}, _address, _argument} = frame,
+         {unit, {fc, direction, width}, address, argument} = frame,
          transid,
          started,
          state
@@ -109,7 +146,7 @@ defmodule Modbuv.Tcp.Server.Handler do
       role: :server,
       slave: unit,
       fc: fc,
-      start_address: elem(frame, 2),
+      start_address: address,
       quantity: frame_quantity(frame),
       transaction_id: transid
     }
@@ -119,21 +156,24 @@ defmodule Modbuv.Tcp.Server.Handler do
         region = region(entry)
 
         result =
-          if direction == :r and not Codec.response_encodable?(frame) do
-            send_exception(state.socket, unit, fc, :einval, transid)
-            {:error, :einval}
-          else
-            case Shared.apply(state.model_pid, frame, region) do
-              {:ok, values} ->
-                :gen_tcp.send(state.socket, Tcp.pack_res(frame, values, transid))
+          case validate_read_request(frame) do
+            {:error, reason} ->
+              send_exception(state.socket, unit, fc, reason, transid)
+              {:error, reason}
 
-              {:error, reason} ->
-                send_exception(state.socket, unit, fc, reason, transid)
-                {:error, reason}
-
-              nil ->
-                :ok
-            end
+            :ok ->
+              execute_frame(
+                frame,
+                unit,
+                fc,
+                direction,
+                width,
+                region,
+                address,
+                argument,
+                transid,
+                state
+              )
           end
 
         Telemetry.server_request_stop(meta, started, result)
@@ -142,6 +182,106 @@ defmodule Modbuv.Tcp.Server.Handler do
       :error ->
         send_exception(state.socket, unit, fc, :efun, transid)
         Telemetry.server_request_stop(meta, started, {:error, :efun})
+    end
+  end
+
+  defp execute_frame(
+         frame,
+         unit,
+         fc,
+         :r,
+         :reg,
+         region,
+         address,
+         quantity,
+         transid,
+         %{read_registers: callback} = state
+       )
+       when is_function(callback, 1) and region in [:hr, :ir] do
+    req = %{
+      unit_id: unit,
+      function_code: fc,
+      region: region,
+      address: address,
+      quantity: quantity
+    }
+
+    case invoke_read_registers(callback, req, quantity) do
+      {:ok, values} ->
+        :gen_tcp.send(state.socket, Tcp.pack_res(frame, values, transid))
+
+      {:error, reason} ->
+        send_exception(state.socket, unit, fc, reason, transid)
+        {:error, reason}
+    end
+  end
+
+  defp execute_frame(
+         frame,
+         unit,
+         fc,
+         _direction,
+         _width,
+         region,
+         _address,
+         _argument,
+         transid,
+         state
+       ) do
+    case Shared.apply(state.model_pid, frame, region) do
+      {:ok, values} ->
+        :gen_tcp.send(state.socket, Tcp.pack_res(frame, values, transid))
+
+      {:error, reason} ->
+        send_exception(state.socket, unit, fc, reason, transid)
+        {:error, reason}
+
+      nil ->
+        :ok
+    end
+  end
+
+  defp validate_read_request({_unit, {fc, :r, :reg}, address, count}) when fc in [3, 4] do
+    cond do
+      not is_integer(count) or count < 1 or count > 125 -> {:error, :einval}
+      address + count > 65_536 -> {:error, :eaddr}
+      true -> :ok
+    end
+  end
+
+  defp validate_read_request({_unit, {_fc, :r, _width}, address, count} = frame) do
+    cond do
+      not Codec.response_encodable?(frame) -> {:error, :einval}
+      address + count > 65_536 -> {:error, :eaddr}
+      true -> :ok
+    end
+  end
+
+  defp validate_read_request(_frame), do: :ok
+
+  defp invoke_read_registers(callback, req, quantity) do
+    try do
+      case callback.(req) do
+        {:ok, values} when is_list(values) and length(values) == quantity ->
+          if Enum.all?(values, &(is_integer(&1) and &1 in 0..65_535)) do
+            {:ok, values}
+          else
+            {:error, :edevice}
+          end
+
+        {:error, reason} when reason in [:illegal_data_address, :eaddr] ->
+          {:error, :eaddr}
+
+        {:error, reason} when reason in [:server_device_failure, :edevice] ->
+          {:error, :edevice}
+
+        _other ->
+          {:error, :edevice}
+      end
+    rescue
+      _ -> {:error, :edevice}
+    catch
+      _, _ -> {:error, :edevice}
     end
   end
 

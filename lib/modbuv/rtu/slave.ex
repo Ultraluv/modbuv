@@ -239,21 +239,27 @@ defmodule Modbuv.Rtu.Slave do
               region = region(entry)
 
               result =
-                if direction == :r and not Rtu.response_fits?(frame) do
-                  send_response(state, Rtu.pack_exception(slave, fc, :einval))
-                  {:error, :einval}
-                else
-                  case Shared.apply(state.model_pid, frame, region) do
-                    {:ok, values} ->
-                      send_response(state, Rtu.pack_res(frame, values))
+                cond do
+                  direction == :r and not Rtu.response_fits?(frame) ->
+                    send_response(state, Rtu.pack_exception(slave, fc, :einval))
+                    {:error, :einval}
 
-                    {:error, reason} ->
-                      send_response(state, Rtu.pack_exception(slave, fc, reason))
-                      {:error, reason}
+                  direction == :r and address + elem(frame, 3) > 65_536 ->
+                    send_response(state, Rtu.pack_exception(slave, fc, :eaddr))
+                    {:error, :eaddr}
 
-                    nil ->
-                      :ok
-                  end
+                  true ->
+                    case Shared.apply(state.model_pid, frame, region) do
+                      {:ok, values} ->
+                        send_response(state, Rtu.pack_res(frame, values))
+
+                      {:error, reason} ->
+                        send_response(state, Rtu.pack_exception(slave, fc, reason))
+                        {:error, reason}
+
+                      nil ->
+                        :ok
+                    end
                 end
 
               Telemetry.server_request_stop(meta, started, result)

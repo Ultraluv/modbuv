@@ -9,7 +9,23 @@ defmodule Modbuv.Tcp.Server do
   alias Modbuv.{FcMap, Model.Shared, Telemetry}
   alias Modbuv.Tcp.Server.{Handler, Supervisor}
 
-  @doc "Starts the TCP server GenServer. `params` must include `:model` and may include `:port`, `:bind_ip`, `:timeout`, `:idle_timeout` (default `:infinity`), `:active`, `:fc_map`, `:fc_map_mode` (`:merge` or `:replace`), and `:sup_opts`."
+  @type register_read_request :: %{
+          unit_id: 0..255,
+          function_code: 1..127,
+          region: :hr | :ir,
+          address: 0..65_535,
+          quantity: 1..125
+        }
+
+  @type register_read_result ::
+          {:ok, [0..65_535]}
+          | {:error, :illegal_data_address | :server_device_failure | :eaddr | :edevice}
+
+  @type read_registers_callback :: (register_read_request() -> register_read_result())
+
+  @type unknown_unit_policy :: :ignore | :gateway_target_failed_to_respond
+
+  @doc "Starts the TCP server GenServer. `params` must include `:model` and may include `:port`, `:bind_ip`, `:timeout`, `:idle_timeout` (default `:infinity`), `:active`, `:fc_map`, `:fc_map_mode` (`:merge` or `:replace`), `:read_registers`, `:unknown_unit` (`:ignore` or `:gateway_target_failed_to_respond`), and `:sup_opts`."
   @spec start_link(keyword(), keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(params, gen_opts \\ []) do
     GenServer.start_link(__MODULE__, {params, self()}, gen_opts)
@@ -63,10 +79,14 @@ defmodule Modbuv.Tcp.Server do
     fc_map_mode = Keyword.get(params, :fc_map_mode, :merge)
     raw_fc_map = Keyword.get(params, :fc_map, %{})
     bind_ip = Keyword.get(params, :bind_ip)
+    read_registers = Keyword.get(params, :read_registers)
+    unknown_unit = Keyword.get(params, :unknown_unit, :ignore)
     sup_opts = Keyword.get(params, :sup_opts, [])
     started = System.monotonic_time()
 
     with {:ok, fc_map} <- FcMap.build(raw_fc_map, fc_map_mode),
+         :ok <- validate_read_registers(read_registers),
+         :ok <- validate_unknown_unit(unknown_unit),
          {:ok, listen_opts, resolved_ip} <- build_listen_opts(bind_ip),
          {:ok, listen} <- :gen_tcp.listen(port, listen_opts) do
       {:ok, actual_port} = :inet.port(listen)
@@ -75,9 +95,17 @@ defmodule Modbuv.Tcp.Server do
       {:ok, sup} = Supervisor.start_link(sup_opts)
       server_pid = self()
 
+      handler_opts = %{
+        model_pid: model_pid,
+        parent_pid: parent_pid,
+        timeout: idle_timeout,
+        read_registers: read_registers,
+        unknown_unit: unknown_unit
+      }
+
       {:ok, acceptor} =
         Task.start_link(fn ->
-          accept_loop(listen, sup, model_pid, parent_pid, server_pid, fc_map, idle_timeout)
+          accept_loop(listen, sup, server_pid, fc_map, handler_opts)
         end)
 
       state = %{
@@ -90,7 +118,9 @@ defmodule Modbuv.Tcp.Server do
         parent_pid: parent_pid,
         fc_map: fc_map,
         timeout: timeout,
-        idle_timeout: idle_timeout
+        idle_timeout: idle_timeout,
+        read_registers: read_registers,
+        unknown_unit: unknown_unit
       }
 
       {:ok, state}
@@ -165,7 +195,7 @@ defmodule Modbuv.Tcp.Server do
     :ok
   end
 
-  defp accept_loop(listen, sup, model_pid, parent_pid, server_pid, current_fc_map, timeout) do
+  defp accept_loop(listen, sup, server_pid, current_fc_map, handler_opts) do
     case :gen_tcp.accept(listen) do
       {:ok, socket} ->
         latest_fc_map =
@@ -175,12 +205,7 @@ defmodule Modbuv.Tcp.Server do
             _, _ -> current_fc_map
           end
 
-        args = %{
-          model_pid: model_pid,
-          parent_pid: parent_pid,
-          fc_map: latest_fc_map,
-          timeout: timeout
-        }
+        args = Map.put(handler_opts, :fc_map, latest_fc_map)
 
         case DynamicSupervisor.start_child(sup, {Handler, {socket, args}}) do
           {:ok, handler} ->
@@ -197,13 +222,13 @@ defmodule Modbuv.Tcp.Server do
             :gen_tcp.close(socket)
         end
 
-        accept_loop(listen, sup, model_pid, parent_pid, server_pid, latest_fc_map, timeout)
+        accept_loop(listen, sup, server_pid, latest_fc_map, handler_opts)
 
       {:error, :closed} ->
         :ok
 
       {:error, _reason} ->
-        accept_loop(listen, sup, model_pid, parent_pid, server_pid, current_fc_map, timeout)
+        accept_loop(listen, sup, server_pid, current_fc_map, handler_opts)
     end
   end
 
@@ -288,4 +313,12 @@ defmodule Modbuv.Tcp.Server do
   end
 
   defp parse_bind_ip(_other), do: :error
+
+  defp validate_read_registers(nil), do: :ok
+  defp validate_read_registers(fun) when is_function(fun, 1), do: :ok
+  defp validate_read_registers(other), do: {:error, {:invalid_read_registers, other}}
+
+  defp validate_unknown_unit(:ignore), do: :ok
+  defp validate_unknown_unit(:gateway_target_failed_to_respond), do: :ok
+  defp validate_unknown_unit(other), do: {:error, {:invalid_unknown_unit, other}}
 end

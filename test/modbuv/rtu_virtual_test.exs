@@ -178,4 +178,21 @@ defmodule Modbuv.RtuVirtualTest do
     Master.stop(master)
     Master.stop(active_master)
   end
+
+  test "RTU slave enforces FC03/FC04 125-register limit and 16-bit address space bounds", %{
+    tty: tty
+  } do
+    model = %{1 => Map.new(0..124, &{{:hr, &1}, &1}) |> Map.put({:hr, 65_535}, 42)}
+    {:ok, slave} = Slave.start_link(tty: tty, model: model)
+    {:ok, master} = Master.start_link(tty: tty, timeout: 1_000)
+
+    assert {:ok, vals} = Master.request(master, {1, {3, :r, :reg}, 0, 125})
+    assert length(vals) == 125
+
+    assert {:ok, [42]} = Master.request(master, {1, {3, :r, :reg}, 65_535, 1})
+    assert {:error, :eaddr} = Master.request(master, {1, {3, :r, :reg}, 65_535, 2})
+
+    Master.stop(master)
+    Slave.stop(slave)
+  end
 end

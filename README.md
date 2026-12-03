@@ -32,7 +32,7 @@ Add `modbuv` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:modbuv, "~> 0.1.10"}
+    {:modbuv, "~> 0.1.11"}
   ]
 end
 ```
@@ -140,14 +140,19 @@ model = %{
 # Start server listening on port 502 (or 0 for ephemeral port)
 {:ok, server} = Server.start_link(port: 502, model: model)
 
-# Or bind to a specific local IP with a strict read-only FC03/FC04 whitelist
+# Or bind to a specific local IP with a strict read-only FC03/FC04 whitelist,
+# live snapshot read callback, and optional 0x0B response for unknown units
 {:ok, ro_server} =
   Server.start_link(
     port: 1502,
     bind_ip: {127, 0, 0, 2},
     model: %{1 => %{{:hr, 0} => 10, {:hr, 1} => 20, {:ir, 0} => 200}},
     fc_map_mode: :replace,
-    fc_map: %{3 => {:r, :reg, :hr}, 4 => {:r, :reg, :ir}}
+    fc_map: %{3 => {:r, :reg, :hr}, 4 => {:r, :reg, :ir}},
+    unknown_unit: :gateway_target_failed_to_respond,
+    read_registers: fn %{unit_id: 1, region: _region, address: _addr, quantity: qty} ->
+      {:ok, List.duplicate(0, qty)}
+    end
   )
 
 # Atomically refresh local :hr or :ir registers independent of fc_map

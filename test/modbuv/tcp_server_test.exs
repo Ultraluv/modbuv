@@ -322,4 +322,245 @@ defmodule Modbuv.TcpServerTest do
     :gen_tcp.close(sock)
     Server.stop(pid)
   end
+
+  test "read_registers callback serves live FC03/FC04 reads once per request without pre-populating model" do
+    test_pid = self()
+
+    callback = fn req ->
+      send(test_pid, {:read_cb, req})
+
+      case {req.region, req.address, req.quantity} do
+        {:hr, 100, 2} -> {:ok, [0x4248, 0x0000]}
+        {:ir, 200, 3} -> {:ok, [11, 22, 33]}
+        _ -> {:error, :illegal_data_address}
+      end
+    end
+
+    # Model only declares unit 1 (no register addresses pre-populated)
+    {:ok, pid, port} =
+      start_server(
+        model: %{1 => %{}},
+        fc_map_mode: :replace,
+        fc_map: %{3 => {:r, :reg, :hr}, 4 => {:r, :reg, :ir}},
+        read_registers: callback
+      )
+
+    {:ok, client} =
+      Modbuv.Tcp.Client.start_link(ip: {127, 0, 0, 1}, tcp_port: port, timeout: 1_000)
+
+    assert :ok = Modbuv.Tcp.Client.connect(client)
+
+    # FC03 read -> single callback invocation, exact word order
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 100, 2})
+    assert {:ok, [0x4248, 0x0000]} = Modbuv.Tcp.Client.confirmation(client)
+
+    assert_receive {:read_cb,
+                    %{unit_id: 1, function_code: 3, region: :hr, address: 100, quantity: 2}},
+                   500
+
+    refute_receive {:read_cb, _}, 50
+
+    # FC04 read -> single callback invocation
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {4, :r, :reg}, 200, 3})
+    assert {:ok, [11, 22, 33]} = Modbuv.Tcp.Client.confirmation(client)
+
+    assert_receive {:read_cb,
+                    %{unit_id: 1, function_code: 4, region: :ir, address: 200, quantity: 3}},
+                   500
+
+    # Read-only whitelist: FC06 / FC16 return 0x01 (:efun) and never invoke callback
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {6, :w, :reg}, 100, 99})
+    assert {:error, :efun} = Modbuv.Tcp.Client.confirmation(client)
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {16, :w, :reg}, 100, [1, 2]})
+    assert {:error, :efun} = Modbuv.Tcp.Client.confirmation(client)
+    refute_receive {:read_cb, _}, 50
+
+    Modbuv.Tcp.Client.stop(client)
+    Server.stop(pid)
+  end
+
+  test "read_registers preserves snapshot consistency under concurrent 2-register updates" do
+    {:ok, snap} = Agent.start_link(fn -> {1, 1} end)
+
+    callback = fn %{region: :hr, address: 0, quantity: 2} ->
+      {hi, lo} = Agent.get(snap, & &1)
+      {:ok, [hi, lo]}
+    end
+
+    {:ok, pid, port} =
+      start_server(
+        model: %{1 => %{}},
+        fc_map_mode: :replace,
+        fc_map: %{3 => {:r, :reg, :hr}},
+        read_registers: callback
+      )
+
+    writer =
+      Task.async(fn ->
+        for n <- 2..200 do
+          Agent.update(snap, fn _ -> {n, n} end)
+        end
+      end)
+
+    {:ok, client} =
+      Modbuv.Tcp.Client.start_link(ip: {127, 0, 0, 1}, tcp_port: port, timeout: 1_000)
+
+    assert :ok = Modbuv.Tcp.Client.connect(client)
+
+    for _ <- 1..30 do
+      assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 0, 2})
+      assert {:ok, [hi, lo]} = Modbuv.Tcp.Client.confirmation(client)
+      assert hi == lo
+    end
+
+    Task.await(writer)
+    Modbuv.Tcp.Client.stop(client)
+    Server.stop(pid)
+    Agent.stop(snap)
+  end
+
+  test "read_registers maps business errors, bad returns, and crashes without breaking the TCP connection" do
+    callback = fn req ->
+      case req.address do
+        0 -> {:ok, [42]}
+        1 -> {:error, :illegal_data_address}
+        2 -> {:error, :server_device_failure}
+        # Wrong length
+        3 -> {:ok, [1, 2]}
+        # Value out of 16-bit range
+        4 -> {:ok, [70_000]}
+        # Raises exception
+        5 -> raise "boom"
+      end
+    end
+
+    {:ok, pid, port} =
+      start_server(
+        model: %{1 => %{{:hr, 2} => 999}},
+        read_registers: callback
+      )
+
+    {:ok, client} =
+      Modbuv.Tcp.Client.start_link(ip: {127, 0, 0, 1}, tcp_port: port, timeout: 1_000)
+
+    assert :ok = Modbuv.Tcp.Client.connect(client)
+
+    # :illegal_data_address -> 0x02 (:eaddr)
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 1, 1})
+    assert {:error, :eaddr} = Modbuv.Tcp.Client.confirmation(client)
+
+    # :server_device_failure -> 0x04 (:edevice), does NOT fall back to in-memory model value 999
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 2, 1})
+    assert {:error, :edevice} = Modbuv.Tcp.Client.confirmation(client)
+
+    # Wrong length -> 0x04 (:edevice)
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 3, 1})
+    assert {:error, :edevice} = Modbuv.Tcp.Client.confirmation(client)
+
+    # Out-of-range value -> 0x04 (:edevice)
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 4, 1})
+    assert {:error, :edevice} = Modbuv.Tcp.Client.confirmation(client)
+
+    # Raised exception -> 0x04 (:edevice)
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 5, 1})
+    assert {:error, :edevice} = Modbuv.Tcp.Client.confirmation(client)
+
+    # Same TCP connection still handles subsequent valid request cleanly
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 0, 1})
+    assert {:ok, [42]} = Modbuv.Tcp.Client.confirmation(client)
+
+    Modbuv.Tcp.Client.stop(client)
+    Server.stop(pid)
+  end
+
+  test "enforces FC03/FC04 quantity (1..125) and 16-bit address space bounds before calling callback" do
+    test_pid = self()
+
+    callback = fn req ->
+      send(test_pid, {:cb_called, req.address, req.quantity})
+      {:ok, List.duplicate(7, req.quantity)}
+    end
+
+    {:ok, pid, port} =
+      start_server(
+        model: %{1 => %{}},
+        fc_map_mode: :replace,
+        fc_map: %{3 => {:r, :reg, :hr}, 4 => {:r, :reg, :ir}},
+        read_registers: callback
+      )
+
+    {:ok, client} =
+      Modbuv.Tcp.Client.start_link(ip: {127, 0, 0, 1}, tcp_port: port, timeout: 1_000)
+
+    assert :ok = Modbuv.Tcp.Client.connect(client)
+
+    # 125 registers -> succeeds
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 0, 125})
+    assert {:ok, vals} = Modbuv.Tcp.Client.confirmation(client)
+    assert length(vals) == 125
+    assert_receive {:cb_called, 0, 125}, 500
+
+    # 126 and 127 registers -> 0x03 (:einval), callback NOT invoked
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 0, 126})
+    assert {:error, :einval} = Modbuv.Tcp.Client.confirmation(client)
+
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {4, :r, :reg}, 0, 127})
+    assert {:error, :einval} = Modbuv.Tcp.Client.confirmation(client)
+
+    # 0 registers (raw MBAP packet) -> 0x03 (:einval), callback NOT invoked
+    {:ok, sock} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 1_000)
+    raw_zero = <<77::16, 0::16, 6::16, 1::8, 3::8, 0::16, 0::16>>
+    :ok = :gen_tcp.send(sock, raw_zero)
+    assert <<77::16, 0::16, 3::16, 1::8, 0x83::8, 3::8>> = recv_adu(sock)
+    :gen_tcp.close(sock)
+
+    # Address 65535, quantity 1 -> succeeds
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 65_535, 1})
+    assert {:ok, [7]} = Modbuv.Tcp.Client.confirmation(client)
+    assert_receive {:cb_called, 65_535, 1}, 500
+
+    # Address 65535, quantity 2 -> 0x02 (:eaddr), callback NOT invoked
+    assert :ok = Modbuv.Tcp.Client.request(client, {1, {3, :r, :reg}, 65_535, 2})
+    assert {:error, :eaddr} = Modbuv.Tcp.Client.confirmation(client)
+
+    refute_receive {:cb_called, _, _}, 50
+
+    Modbuv.Tcp.Client.stop(client)
+    Server.stop(pid)
+  end
+
+  test "unknown_unit: :gateway_target_failed_to_respond returns 0x0B without invoking callback" do
+    Process.flag(:trap_exit, true)
+    test_pid = self()
+
+    callback = fn req ->
+      send(test_pid, {:cb_called, req})
+      {:ok, [1]}
+    end
+
+    {:ok, pid, port} =
+      start_server(
+        model: %{1 => %{}},
+        read_registers: callback,
+        unknown_unit: :gateway_target_failed_to_respond
+      )
+
+    {:ok, sock} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 1_000)
+    req = Tcp.pack_req({9, {3, :r, :reg}, 0, 1}, 42)
+    :ok = :gen_tcp.send(sock, req)
+
+    # Response preserves transaction ID 42, unit 9, exception FC 0x83, exception code 0x0B (11)
+    assert <<42::16, 0::16, 3::16, 9::8, 0x83::8, 0x0B::8>> = recv_adu(sock)
+    refute_receive {:cb_called, _}, 50
+
+    :gen_tcp.close(sock)
+    Server.stop(pid)
+
+    # Startup validation rejects invalid options
+    assert {:error, {:invalid_unknown_unit, :bogus}} =
+             Server.start_link(port: 0, model: @model, unknown_unit: :bogus)
+
+    assert {:error, {:invalid_read_registers, :not_a_fun}} =
+             Server.start_link(port: 0, model: @model, read_registers: :not_a_fun)
+  end
 end
