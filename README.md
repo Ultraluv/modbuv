@@ -232,12 +232,15 @@ server or slave waits for its result before responding to the Modbus request.
 The request map includes `:unit_id`, `:function_code`, `:region`, `:width`,
 `:address`, and `:quantity`. The region comes from `fc_map`.
 
-| Region | Default reads | Default writes |
-| --- | --- | --- |
-| `:c` (coils) | FC01 | FC05, FC15 |
-| `:i` (discrete inputs) | FC02 | Requires a custom function code |
-| `:hr` (holding registers) | FC03 | FC06, FC16 |
-| `:ir` (input registers) | FC04 | Requires a custom function code |
+| Region | Maximum values per read | Default reads | Default writes |
+| --- | ---: | --- | --- |
+| `:c` (coils) | 2,000 | FC01 | FC05, FC15 |
+| `:i` (discrete inputs) | 2,000 | FC02 | Requires a custom function code |
+| `:hr` (holding registers) | 125 | FC03 | FC06, FC16 |
+| `:ir` (input registers) | 125 | FC04 | Requires a custom function code |
+
+The mapped region determines the read limit for TCP and RTU. A mapping
+with register-width responses also has a 125-value limit to fit the PDU.
 
 Both callbacks support custom function codes. For example, this server
 stores two input registers in an Agent and exposes them through FC04,

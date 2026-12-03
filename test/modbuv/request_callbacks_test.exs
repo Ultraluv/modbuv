@@ -1,8 +1,8 @@
 defmodule Modbuv.RequestCallbacksTest do
   use ExUnit.Case, async: true
 
-  alias Modbuv.Rtu.{Master, Slave}
-  alias Modbuv.Tcp
+  alias Modbuv.{Codec, CRC, Rtu, Tcp}
+  alias Modbuv.Rtu.{Master, Slave, VirtualBus}
   alias Modbuv.Tcp.Server
 
   @fc_map %{65 => {:w, :bit, :i, :single}, 66 => {:w, :reg, :ir, :multi}}
@@ -83,6 +83,43 @@ defmodule Modbuv.RequestCallbacksTest do
     end
   end
 
+  for transport <- [:tcp, :rtu_raw] do
+    @tag transport: transport
+    test "#{transport} enforces region read limits before dispatch", %{transport: transport} do
+      cases = [
+        {68, :bit, :c, 2_000},
+        {69, :bit, :i, 2_000},
+        {70, :reg, :hr, 125},
+        {71, :reg, :ir, 125},
+        {3, :bit, :c, 2_000},
+        {72, :bit, :hr, 125},
+        {73, :reg, :c, 125}
+      ]
+
+      owner = self()
+      fc_map = Map.new(cases, fn {fc, width, region, _limit} -> {fc, {:r, width, region}} end)
+
+      request =
+        start_transport(transport,
+          fc_map: fc_map,
+          read_callback: fn %{function_code: fc, region: region, quantity: count} ->
+            send(owner, {:read, fc, region, count})
+            {:ok, List.duplicate(1, count)}
+          end
+        )
+
+      for {fc, width, region, limit} <- cases do
+        assert {:ok, values} = request.({1, {fc, :r, width}, 65_536 - limit, limit})
+        assert length(values) == limit
+        assert_receive {:read, ^fc, ^region, ^limit}
+
+        assert {:error, :einval} = request.({1, {fc, :r, width}, 0, limit + 1})
+        assert {:error, :eaddr} = request.({1, {fc, :r, width}, 65_537 - limit, limit})
+        refute_received {:read, _, _, _}
+      end
+    end
+  end
+
   test "RTU broadcasts dispatch to every configured unit even when a callback fails" do
     owner = self()
 
@@ -101,7 +138,9 @@ defmodule Modbuv.RequestCallbacksTest do
   end
 
   defp start_transport(:tcp, opts) do
-    {:ok, server} = Server.start_link([port: 0, model: @model, fc_map: @fc_map] ++ opts)
+    {:ok, server} =
+      Server.start_link(Keyword.merge([port: 0, model: @model, fc_map: @fc_map], opts))
+
     port = :sys.get_state(server).port
 
     fn frame ->
@@ -124,5 +163,24 @@ defmodule Modbuv.RequestCallbacksTest do
     {:ok, _slave} = Slave.start_link([tty: tty, model: @model, fc_map: @fc_map] ++ opts)
     {:ok, master} = Master.start_link(tty: tty, timeout: 2_000)
     &Master.request(master, &1)
+  end
+
+  defp start_transport(:rtu_raw, opts) do
+    bus = "limits_#{System.unique_integer([:positive])}"
+    params = Keyword.merge([tty: "virtual:#{bus}", model: @model], opts)
+    {:ok, _slave} = Slave.start_link(params)
+    :ok = VirtualBus.attach(bus, self())
+
+    fn {unit, _, _, _} = frame ->
+      # Send directly so client-side frame sizing does not reject the oversized request.
+      payload = <<unit, Codec.pack_request(frame)::binary>>
+      :ok = VirtualBus.broadcast(bus, self(), <<payload::binary, CRC.crc(payload)::little-16>>)
+      assert_receive {:virtual_bus_data, _sender, response}, 1_000
+
+      case Rtu.parse_res(frame, response) do
+        values when is_list(values) -> {:ok, values}
+        error -> error
+      end
+    end
   end
 end

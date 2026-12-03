@@ -257,7 +257,7 @@ defmodule Modbuv.Rtu.Slave do
       {:ok, {0, {fc, :w, _width}, address, _argument} = frame} ->
         handle_broadcast_write(frame, fc, address, started, state)
 
-      {:ok, {slave, {fc, direction, _width}, address, argument} = frame} ->
+      {:ok, {slave, {fc, _, _}, address, _argument} = frame} ->
         if known_slave?(state.model_pid, slave) do
           meta = %{
             transport: :rtu,
@@ -271,21 +271,7 @@ defmodule Modbuv.Rtu.Slave do
 
           case FcMap.lookup(state.fc_map, fc) do
             {:ok, entry} ->
-              region = region(entry)
-
-              result =
-                cond do
-                  direction == :r and not Rtu.response_fits?(frame) ->
-                    send_response(state, Rtu.pack_exception(slave, fc, :einval))
-                    {:error, :einval}
-
-                  direction == :r and address + argument > 65_536 ->
-                    send_response(state, Rtu.pack_exception(slave, fc, :eaddr))
-                    {:error, :eaddr}
-
-                  true ->
-                    execute_frame(frame, region, state)
-                end
+              result = execute_frame(frame, region(entry), state)
 
               Telemetry.server_request_stop(meta, started, result)
               notify(state.parent_pid, {:slave_request, frame})

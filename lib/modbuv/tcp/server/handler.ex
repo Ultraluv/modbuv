@@ -3,7 +3,7 @@ defmodule Modbuv.Tcp.Server.Handler do
 
   use GenServer
 
-  alias Modbuv.{Codec, FcMap, RequestCallbacks, Tcp, Telemetry}
+  alias Modbuv.{FcMap, RequestCallbacks, Tcp, Telemetry}
   alias Modbuv.Model.Shared
 
   @spec start_link({port(), map()}) :: {:ok, pid()}
@@ -158,17 +158,7 @@ defmodule Modbuv.Tcp.Server.Handler do
 
     case FcMap.lookup(fc_map, fc) do
       {:ok, entry} ->
-        region = region(entry)
-
-        result =
-          case validate_read_request(frame) do
-            {:error, reason} ->
-              send_exception(state.socket, unit, fc, reason, transid)
-              {:error, reason}
-
-            :ok ->
-              execute_frame(frame, region, transid, state)
-          end
+        result = execute_frame(frame, region(entry), transid, state)
 
         Telemetry.server_request_stop(meta, started, result)
         notify(state.parent_pid, frame)
@@ -192,24 +182,6 @@ defmodule Modbuv.Tcp.Server.Handler do
         :ok
     end
   end
-
-  defp validate_read_request({_unit, {fc, :r, :reg}, address, count}) when fc in [3, 4] do
-    cond do
-      not is_integer(count) or count < 1 or count > 125 -> {:error, :einval}
-      address + count > 65_536 -> {:error, :eaddr}
-      true -> :ok
-    end
-  end
-
-  defp validate_read_request({_unit, {_fc, :r, _width}, address, count} = frame) do
-    cond do
-      not Codec.response_encodable?(frame) -> {:error, :einval}
-      address + count > 65_536 -> {:error, :eaddr}
-      true -> :ok
-    end
-  end
-
-  defp validate_read_request(_frame), do: :ok
 
   defp frame_quantity({_unit, {_fc, :r, _width}, _addr, count}) when is_integer(count), do: count
 

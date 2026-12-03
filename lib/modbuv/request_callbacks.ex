@@ -20,9 +20,8 @@ defmodule Modbuv.RequestCallbacks do
   def execute({unit, {fc, direction, width}, address, argument} = frame, region, state) do
     quantity = quantity(direction, argument)
 
-    if address + quantity > 65_536 do
-      {:error, :eaddr}
-    else
+    with :ok <- validate_quantity(direction, region, width, quantity),
+         :ok <- validate_address(address, quantity) do
       request = %{
         unit_id: unit,
         function_code: fc,
@@ -37,6 +36,21 @@ defmodule Modbuv.RequestCallbacks do
       end
     end
   end
+
+  defp validate_quantity(:r, region, width, count) do
+    region_limit = if region in [:c, :i], do: 2_000, else: 125
+    # A register response can fit at most 125 values in a 253-byte PDU.
+    limit = if width == :reg, do: min(region_limit, 125), else: region_limit
+
+    if is_integer(count) and count >= 1 and count <= limit,
+      do: :ok,
+      else: {:error, :einval}
+  end
+
+  defp validate_quantity(:w, _region, _width, _count), do: :ok
+
+  defp validate_address(address, quantity) when address + quantity <= 65_536, do: :ok
+  defp validate_address(_address, _quantity), do: {:error, :eaddr}
 
   defp quantity(:r, count), do: count
   defp quantity(:w, values) when is_list(values), do: length(values)

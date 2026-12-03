@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Apply read quantity limits by mapped region on TCP and RTU, including custom function codes.
+
 ## 0.1.13 - 2026-12-03
 
 ### Features
