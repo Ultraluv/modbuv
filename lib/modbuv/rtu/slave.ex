@@ -9,7 +9,7 @@ defmodule Modbuv.Rtu.Slave do
   require Logger
 
   alias Modbuv.Rtu.Transport
-  alias Modbuv.{FcMap, Rtu, Telemetry}
+  alias Modbuv.{FcMap, RequestCallbacks, Rtu, Telemetry}
   alias Modbuv.Model.Shared
   alias Modbuv.Rtu.Framer
 
@@ -21,9 +21,11 @@ defmodule Modbuv.Rtu.Slave do
             uart_opts: [],
             fc_map: %{},
             read_registers: nil,
+            read_callback: nil,
+            write_callback: nil,
             status: :closed
 
-  @doc "Starts the RTU slave GenServer. `params` must include `:tty` and `:model`, and may include `:active`, `:timeout`, `:uart_opts`, `:fc_map`, `:fc_map_mode` (`:merge` or `:replace`), and `:read_registers`."
+  @doc "Starts the RTU slave GenServer. `params` must include `:tty` and `:model`, and may include `:active`, `:timeout`, `:uart_opts`, `:fc_map`, `:fc_map_mode` (`:merge` or `:replace`), `:read_registers`, `:read_callback`, and `:write_callback`."
   @spec start_link(keyword(), keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(params, gen_opts \\ []) do
     GenServer.start_link(__MODULE__, {params, self()}, gen_opts)
@@ -87,7 +89,7 @@ defmodule Modbuv.Rtu.Slave do
     read_registers = Keyword.get(params, :read_registers)
 
     with {:ok, fc_map} <- FcMap.build(raw_fc_map, fc_map_mode),
-         :ok <- validate_read_registers(read_registers) do
+         :ok <- RequestCallbacks.validate(params) do
       parent_pid = if active, do: parent_pid
 
       transport = Transport.resolve_transport(params, tty)
@@ -120,6 +122,8 @@ defmodule Modbuv.Rtu.Slave do
         uart_opts: uart_opts,
         fc_map: fc_map,
         read_registers: read_registers,
+        read_callback: Keyword.get(params, :read_callback),
+        write_callback: Keyword.get(params, :write_callback),
         status: status
       }
 
@@ -253,7 +257,7 @@ defmodule Modbuv.Rtu.Slave do
       {:ok, {0, {fc, :w, _width}, address, _argument} = frame} ->
         handle_broadcast_write(frame, fc, address, started, state)
 
-      {:ok, {slave, {fc, direction, width}, address, argument} = frame} ->
+      {:ok, {slave, {fc, direction, _width}, address, argument} = frame} ->
         if known_slave?(state.model_pid, slave) do
           meta = %{
             transport: :rtu,
@@ -280,17 +284,7 @@ defmodule Modbuv.Rtu.Slave do
                     {:error, :eaddr}
 
                   true ->
-                    execute_frame(
-                      frame,
-                      slave,
-                      fc,
-                      direction,
-                      width,
-                      region,
-                      address,
-                      argument,
-                      state
-                    )
+                    execute_frame(frame, region, state)
                 end
 
               Telemetry.server_request_stop(meta, started, result)
@@ -329,12 +323,20 @@ defmodule Modbuv.Rtu.Slave do
         region = region(entry)
         units = state.model_pid |> Shared.state() |> Map.keys() |> Enum.filter(&(&1 in 1..247))
 
-        Enum.each(units, fn unit ->
-          Shared.apply(state.model_pid, {unit, {fc, :w, width}, address, argument}, region)
-        end)
+        result =
+          Enum.reduce(units, :ok, fn unit, result ->
+            case RequestCallbacks.execute(
+                   {unit, {fc, :w, width}, address, argument},
+                   region,
+                   state
+                 ) do
+              {:error, _reason} = error when result == :ok -> error
+              _other -> result
+            end
+          end)
 
-        # Per Modbus over Serial Line spec, broadcast writes MUST remain silent on the bus.
-        Telemetry.server_request_stop(meta, started, :ok)
+        # Broadcast writes remain silent on the bus, including callback failures.
+        Telemetry.server_request_stop(meta, started, result)
         notify(state.parent_pid, {:slave_request, frame})
 
       :error ->
@@ -342,38 +344,8 @@ defmodule Modbuv.Rtu.Slave do
     end
   end
 
-  defp execute_frame(
-         frame,
-         slave,
-         fc,
-         :r,
-         :reg,
-         region,
-         address,
-         quantity,
-         %{read_registers: callback} = state
-       )
-       when is_function(callback, 1) and region in [:hr, :ir] do
-    req = %{
-      unit_id: slave,
-      function_code: fc,
-      region: region,
-      address: address,
-      quantity: quantity
-    }
-
-    case invoke_read_registers(callback, req, quantity) do
-      {:ok, values} ->
-        send_response(state, Rtu.pack_res(frame, values))
-
-      {:error, reason} ->
-        send_response(state, Rtu.pack_exception(slave, fc, reason))
-        {:error, reason}
-    end
-  end
-
-  defp execute_frame(frame, slave, fc, _direction, _width, region, _address, _argument, state) do
-    case Shared.apply(state.model_pid, frame, region) do
+  defp execute_frame({slave, {fc, _, _}, _, _} = frame, region, state) do
+    case RequestCallbacks.execute(frame, region, state) do
       {:ok, values} ->
         send_response(state, Rtu.pack_res(frame, values))
 
@@ -385,36 +357,6 @@ defmodule Modbuv.Rtu.Slave do
         :ok
     end
   end
-
-  defp invoke_read_registers(callback, req, quantity) do
-    try do
-      case callback.(req) do
-        {:ok, values} when is_list(values) and length(values) == quantity ->
-          if Enum.all?(values, &(is_integer(&1) and &1 in 0..65_535)) do
-            {:ok, values}
-          else
-            {:error, :edevice}
-          end
-
-        {:error, reason} when reason in [:illegal_data_address, :eaddr] ->
-          {:error, :eaddr}
-
-        {:error, reason} when reason in [:server_device_failure, :edevice] ->
-          {:error, :edevice}
-
-        _other ->
-          {:error, :edevice}
-      end
-    rescue
-      _ -> {:error, :edevice}
-    catch
-      _, _ -> {:error, :edevice}
-    end
-  end
-
-  defp validate_read_registers(nil), do: :ok
-  defp validate_read_registers(fun) when is_function(fun, 1), do: :ok
-  defp validate_read_registers(other), do: {:error, {:invalid_read_registers, other}}
 
   defp maybe_exception(_raw, _fc, :ecrc, _started, _state), do: :ok
 

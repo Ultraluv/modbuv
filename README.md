@@ -32,7 +32,7 @@ Add `modbuv` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:modbuv, "~> 0.1.12"}
+    {:modbuv, "~> 0.1.13"}
   ]
 end
 ```
@@ -223,6 +223,79 @@ Slave.stop(slave)
 
 ---
 
+### Synchronous read and write callbacks
+
+Both `Tcp.Server.start_link/1` and `Rtu.Slave.start_link/1` accept
+`:read_callback` and `:write_callback`. Each is an arity-one function. The
+server or slave waits for its result before responding to the Modbus request.
+
+The request map includes `:unit_id`, `:function_code`, `:region`, `:width`,
+`:address`, and `:quantity`. The region comes from `fc_map`.
+
+| Region | Default reads | Default writes |
+| --- | --- | --- |
+| `:c` (coils) | FC01 | FC05, FC15 |
+| `:i` (discrete inputs) | FC02 | Requires a custom function code |
+| `:hr` (holding registers) | FC03 | FC06, FC16 |
+| `:ir` (input registers) | FC04 | Requires a custom function code |
+
+Both callbacks support custom function codes. For example, this server
+stores two input registers in an Agent and exposes them through FC04,
+custom read FC67, and custom multi-write FC66.
+
+```elixir
+{:ok, registers} = Agent.start_link(fn -> [10, 20] end)
+
+{:ok, server} =
+  Modbuv.Tcp.Server.start_link(
+    port: 1502,
+    model: %{1 => %{}},
+    fc_map: %{66 => {:w, :reg, :ir, :multi}, 67 => {:r, :reg, :ir}},
+    read_callback: fn
+      %{region: :ir, address: 0, quantity: 2} -> {:ok, Agent.get(registers, & &1)}
+      %{region: :ir} -> {:error, :illegal_data_address}
+      _request -> :default
+    end,
+    write_callback: fn
+      %{region: :ir, address: 0, values: [_, _] = values} ->
+        Agent.update(registers, fn _previous -> values end)
+
+      %{region: :ir} ->
+        {:error, :illegal_data_address}
+
+      _request ->
+        :default
+    end
+  )
+```
+
+Pass the same `model`, `fc_map`, and callback options to
+`Rtu.Slave.start_link/1` along with its `tty`. For RTU custom writes, use
+`:single` or `:multi` in the function-code entry to select the request
+frame layout. For example, `65 => {:w, :bit, :i, :single}` enables writes
+to discrete inputs.
+
+- **Read** returns `{:ok, values}` with exactly `quantity` integers. Bit
+  values are 0 or 1 and register values are 0 through 65535.
+- **Write** also receives `:values`, a list for both single and multiple
+  writes. Return `:ok` after applying the entire write in your backend.
+- **Fallback** returns `:default` from either callback to use the local
+  model for that request. A callback-handled operation uses the callback's
+  backend alone. Include each served unit ID in `model`, using an empty
+  unit map if all its addresses are handled by callbacks.
+- **Errors** return `{:error, :illegal_data_address}`,
+  `{:error, :illegal_data_value}`, or `{:error, :server_device_failure}`
+  for Modbus exceptions 02, 03, and 04. Raised exceptions and invalid
+  callback results produce exception 04.
+
+The existing `:read_registers` option is used when `:read_callback` is
+omitted. Local DB APIs such as `Server.update/2`, `Slave.request/2`, and
+`put_registers/5` access the local model directly. TCP callbacks can run
+concurrently across connections. An RTU broadcast calls the write callback
+once per configured unit in 1 through 247 and sends no response.
+
+---
+
 ### 5. In-Memory Virtual Bus & Pluggable Transports (Hardware-Free Testing)
 
 `modbuv` provides an in-memory RS-485 virtual bus and a pluggable transport layer (`Modbuv.Rtu.Transport`). You can run full end-to-end Modbus RTU tests and LiveView simulations in pure memory **without any physical serial ports, USB dongles, or OS-level `socat` pseudo-terminals**:
@@ -357,7 +430,7 @@ Modbuv.CRC.crc(<<0x01, 0x03, 0x00, 0x00, 0x00, 0x01>>) # => 0x0A84
 # Run the standard suite (hardware-tagged tests excluded)
 mix test
 
-# Run protocol decoder & framer fuzzing harness (default 500 iterations x 14 decoders)
+# Fuzz protocol decoders, RTU framing, and synchronous callbacks (default 500 iterations)
 mix run fuzz/fuzz_decoders.exs
 
 # Run the end-to-end plant gateway demo and standalone examples (no hardware required)

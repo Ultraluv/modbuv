@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.13 - 2026-12-03
+
+### Features
+- Added synchronous `:read_callback` and `:write_callback` options to TCP Server and RTU Slave. Both support all four regions and use `fc_map` for standard and custom function codes.
+- Added per-request local model fallback with `:default` and exception mapping for callback errors. The existing `:read_registers` option remains available.
+- RTU broadcast writes invoke the write callback for each configured unit and remain silent on the bus.
+- Extended the fuzz harness with standard and custom function-code seeds and randomized callback results across all four regions.
+
 ## 0.1.12 - 2026-12-03
 
 ### Features & Fixes

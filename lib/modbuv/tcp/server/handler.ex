@@ -3,7 +3,7 @@ defmodule Modbuv.Tcp.Server.Handler do
 
   use GenServer
 
-  alias Modbuv.{Codec, FcMap, Tcp, Telemetry}
+  alias Modbuv.{Codec, FcMap, RequestCallbacks, Tcp, Telemetry}
   alias Modbuv.Model.Shared
 
   @spec start_link({port(), map()}) :: {:ok, pid()}
@@ -30,6 +30,8 @@ defmodule Modbuv.Tcp.Server.Handler do
       fc_map_table: Map.get(opts, :fc_map_table),
       timeout: Map.get(opts, :timeout, :infinity),
       read_registers: Map.get(opts, :read_registers),
+      read_callback: Map.get(opts, :read_callback),
+      write_callback: Map.get(opts, :write_callback),
       unknown_unit: Map.get(opts, :unknown_unit, :ignore),
       buffer: <<>>
     }
@@ -138,7 +140,7 @@ defmodule Modbuv.Tcp.Server.Handler do
   end
 
   defp process_frame(
-         {unit, {fc, direction, width}, address, argument} = frame,
+         {unit, {fc, _, _}, address, _argument} = frame,
          transid,
          started,
          fc_map,
@@ -165,18 +167,7 @@ defmodule Modbuv.Tcp.Server.Handler do
               {:error, reason}
 
             :ok ->
-              execute_frame(
-                frame,
-                unit,
-                fc,
-                direction,
-                width,
-                region,
-                address,
-                argument,
-                transid,
-                state
-              )
+              execute_frame(frame, region, transid, state)
           end
 
         Telemetry.server_request_stop(meta, started, result)
@@ -188,50 +179,8 @@ defmodule Modbuv.Tcp.Server.Handler do
     end
   end
 
-  defp execute_frame(
-         frame,
-         unit,
-         fc,
-         :r,
-         :reg,
-         region,
-         address,
-         quantity,
-         transid,
-         %{read_registers: callback} = state
-       )
-       when is_function(callback, 1) and region in [:hr, :ir] do
-    req = %{
-      unit_id: unit,
-      function_code: fc,
-      region: region,
-      address: address,
-      quantity: quantity
-    }
-
-    case invoke_read_registers(callback, req, quantity) do
-      {:ok, values} ->
-        :gen_tcp.send(state.socket, Tcp.pack_res(frame, values, transid))
-
-      {:error, reason} ->
-        send_exception(state.socket, unit, fc, reason, transid)
-        {:error, reason}
-    end
-  end
-
-  defp execute_frame(
-         frame,
-         unit,
-         fc,
-         _direction,
-         _width,
-         region,
-         _address,
-         _argument,
-         transid,
-         state
-       ) do
-    case Shared.apply(state.model_pid, frame, region) do
+  defp execute_frame({unit, {fc, _, _}, _, _} = frame, region, transid, state) do
+    case RequestCallbacks.execute(frame, region, state) do
       {:ok, values} ->
         :gen_tcp.send(state.socket, Tcp.pack_res(frame, values, transid))
 
@@ -261,32 +210,6 @@ defmodule Modbuv.Tcp.Server.Handler do
   end
 
   defp validate_read_request(_frame), do: :ok
-
-  defp invoke_read_registers(callback, req, quantity) do
-    try do
-      case callback.(req) do
-        {:ok, values} when is_list(values) and length(values) == quantity ->
-          if Enum.all?(values, &(is_integer(&1) and &1 in 0..65_535)) do
-            {:ok, values}
-          else
-            {:error, :edevice}
-          end
-
-        {:error, reason} when reason in [:illegal_data_address, :eaddr] ->
-          {:error, :eaddr}
-
-        {:error, reason} when reason in [:server_device_failure, :edevice] ->
-          {:error, :edevice}
-
-        _other ->
-          {:error, :edevice}
-      end
-    rescue
-      _ -> {:error, :edevice}
-    catch
-      _, _ -> {:error, :edevice}
-    end
-  end
 
   defp frame_quantity({_unit, {_fc, :r, _width}, _addr, count}) when is_integer(count), do: count
 

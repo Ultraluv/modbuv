@@ -6,7 +6,7 @@ defmodule Modbuv.Tcp.Server do
 
   use GenServer
 
-  alias Modbuv.{FcMap, Model.Shared, Telemetry}
+  alias Modbuv.{FcMap, Model.Shared, RequestCallbacks, Telemetry}
   alias Modbuv.Tcp.Server.{Handler, Supervisor}
 
   @type register_read_request :: %{
@@ -25,7 +25,7 @@ defmodule Modbuv.Tcp.Server do
 
   @type unknown_unit_policy :: :ignore | :gateway_target_failed_to_respond
 
-  @doc "Starts the TCP server GenServer. `params` must include `:model` and may include `:port`, `:bind_ip`, `:timeout`, `:idle_timeout` (default `:infinity`), `:active`, `:fc_map`, `:fc_map_mode` (`:merge` or `:replace`), `:read_registers`, `:unknown_unit` (`:ignore` or `:gateway_target_failed_to_respond`), and `:sup_opts`."
+  @doc "Starts the TCP server GenServer. `params` must include `:model` and may include `:port`, `:bind_ip`, `:timeout`, `:idle_timeout` (default `:infinity`), `:active`, `:fc_map`, `:fc_map_mode` (`:merge` or `:replace`), `:read_registers`, `:read_callback`, `:write_callback`, `:unknown_unit` (`:ignore` or `:gateway_target_failed_to_respond`), and `:sup_opts`."
   @spec start_link(keyword(), keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(params, gen_opts \\ []) do
     GenServer.start_link(__MODULE__, {params, self()}, gen_opts)
@@ -85,7 +85,7 @@ defmodule Modbuv.Tcp.Server do
     started = System.monotonic_time()
 
     with {:ok, fc_map} <- FcMap.build(raw_fc_map, fc_map_mode),
-         :ok <- validate_read_registers(read_registers),
+         :ok <- RequestCallbacks.validate(params),
          :ok <- validate_unknown_unit(unknown_unit),
          {:ok, listen_opts, resolved_ip} <- build_listen_opts(bind_ip),
          {:ok, listen} <- :gen_tcp.listen(port, listen_opts) do
@@ -101,6 +101,8 @@ defmodule Modbuv.Tcp.Server do
         parent_pid: parent_pid,
         timeout: idle_timeout,
         read_registers: read_registers,
+        read_callback: Keyword.get(params, :read_callback),
+        write_callback: Keyword.get(params, :write_callback),
         unknown_unit: unknown_unit,
         fc_map_table: fc_map_table
       }
@@ -304,10 +306,6 @@ defmodule Modbuv.Tcp.Server do
   end
 
   defp parse_bind_ip(_other), do: :error
-
-  defp validate_read_registers(nil), do: :ok
-  defp validate_read_registers(fun) when is_function(fun, 1), do: :ok
-  defp validate_read_registers(other), do: {:error, {:invalid_read_registers, other}}
 
   defp validate_unknown_unit(:ignore), do: :ok
   defp validate_unknown_unit(:gateway_target_failed_to_respond), do: :ok
