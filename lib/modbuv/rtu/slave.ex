@@ -219,46 +219,84 @@ defmodule Modbuv.Rtu.Slave do
   def handle_info(_message, state), do: {:noreply, state}
 
   defp handle_frame(raw, state) do
+    started = System.monotonic_time()
+
     case Rtu.parse_req(raw, state.fc_map) do
-      {:ok, {slave, {fc, direction, _width}, _address, _argument} = frame} ->
+      {:ok, {slave, {fc, direction, _width}, address, _argument} = frame} ->
         if known_slave?(state.model_pid, slave) do
-          entry = FcMap.lookup(state.fc_map, fc)
+          meta = %{
+            transport: :rtu,
+            role: :slave,
+            tty: state.tty,
+            slave: slave,
+            fc: fc,
+            start_address: address,
+            quantity: frame_quantity(frame)
+          }
 
-          with {:ok, entry} <- entry do
-            region = region(entry)
+          case FcMap.lookup(state.fc_map, fc) do
+            {:ok, entry} ->
+              region = region(entry)
 
-            if direction == :r and not Rtu.response_fits?(frame) do
-              send_response(state, Rtu.pack_exception(slave, fc, :einval))
-            else
-              case Shared.apply(state.model_pid, frame, region) do
-                {:ok, values} -> send_response(state, Rtu.pack_res(frame, values))
-                {:error, reason} -> send_response(state, Rtu.pack_exception(slave, fc, reason))
-                nil -> :ok
-              end
-            end
+              result =
+                if direction == :r and not Rtu.response_fits?(frame) do
+                  send_response(state, Rtu.pack_exception(slave, fc, :einval))
+                  {:error, :einval}
+                else
+                  case Shared.apply(state.model_pid, frame, region) do
+                    {:ok, values} ->
+                      send_response(state, Rtu.pack_res(frame, values))
 
-            notify(state.parent_pid, {:slave_request, frame})
+                    {:error, reason} ->
+                      send_response(state, Rtu.pack_exception(slave, fc, reason))
+                      {:error, reason}
+
+                    nil ->
+                      :ok
+                  end
+                end
+
+              Telemetry.server_request_stop(meta, started, result)
+              notify(state.parent_pid, {:slave_request, frame})
+
+            :error ->
+              send_response(state, Rtu.pack_exception(slave, fc, :efun))
+              Telemetry.server_request_stop(meta, started, {:error, :efun})
           end
         end
 
       {:error, reason, fc} ->
-        maybe_exception(raw, fc, reason, state)
+        maybe_exception(raw, fc, reason, started, state)
     end
   end
 
-  defp maybe_exception(_raw, _fc, :ecrc, _state), do: :ok
+  defp maybe_exception(_raw, _fc, :ecrc, _started, _state), do: :ok
 
-  defp maybe_exception(raw, fc, reason, state)
+  defp maybe_exception(raw, fc, reason, started, state)
        when is_integer(fc) and fc in 1..127 and byte_size(raw) >= 1 do
     slave = :binary.at(raw, 0)
 
     if known_slave?(state.model_pid, slave) do
       send_response(state, Rtu.pack_exception(slave, fc, reason))
       notify(state.parent_pid, {:slave_exception, raw, slave, fc, reason})
+
+      Telemetry.server_request_stop(
+        %{
+          transport: :rtu,
+          role: :slave,
+          tty: state.tty,
+          slave: slave,
+          fc: fc,
+          start_address: nil,
+          quantity: nil
+        },
+        started,
+        {:error, reason}
+      )
     end
   end
 
-  defp maybe_exception(_raw, _fc, _reason, _state), do: :ok
+  defp maybe_exception(_raw, _fc, _reason, _started, _state), do: :ok
 
   defp known_slave?(model_pid, slave) do
     model_pid |> Shared.state() |> Map.has_key?(slave)
@@ -266,10 +304,22 @@ defmodule Modbuv.Rtu.Slave do
 
   defp send_response(state, adu) do
     case state.transport.write(state.uart_pid, adu) do
-      :ok -> :ok
-      {:error, reason} -> Logger.warning("Modbuv RTU slave write failed: #{inspect(reason)}")
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Modbuv RTU slave write failed: #{inspect(reason)}")
+        {:error, reason}
     end
   end
+
+  defp frame_quantity({_slave, {_fc, :r, _width}, _addr, count}) when is_integer(count), do: count
+
+  defp frame_quantity({_slave, {_fc, :w, _width}, _addr, values}) when is_list(values),
+    do: length(values)
+
+  defp frame_quantity({_slave, {_fc, :w, _width}, _addr, value}) when is_integer(value), do: 1
+  defp frame_quantity(_frame), do: nil
 
   defp region({:r, _width, region}), do: region
   defp region({:w, _width, region, _mode}), do: region

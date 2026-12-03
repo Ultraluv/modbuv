@@ -293,4 +293,33 @@ defmodule Modbuv.TcpServerTest do
 
     Server.stop(pid)
   end
+
+  test "accept_loop survives max_children limit without crashing server" do
+    {:ok, pid, port} = start_server(sup_opts: [max_children: 1])
+
+    {:ok, sock1} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 1_000)
+    # Second connection hits max_children: 1 and is closed gracefully; server stays alive
+    {:ok, sock2} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 1_000)
+    assert {:error, :closed} = :gen_tcp.recv(sock2, 0, 500)
+    assert Process.alive?(pid)
+
+    # First connection still works normally
+    :ok = :gen_tcp.send(sock1, Tcp.pack_req({1, {3, :r, :reg}, 0, 1}, 1))
+    assert Tcp.parse_res({1, {3, :r, :reg}, 0, 1}, recv_adu(sock1)) == [10]
+
+    :gen_tcp.close(sock1)
+    :gen_tcp.close(sock2)
+    Server.stop(pid)
+  end
+
+  test "idle client connection is closed after server idle_timeout" do
+    {:ok, pid, port} = start_server(idle_timeout: 60)
+    {:ok, sock} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 1_000)
+
+    assert {:error, :closed} = :gen_tcp.recv(sock, 0, 500)
+    assert Process.alive?(pid)
+
+    :gen_tcp.close(sock)
+    Server.stop(pid)
+  end
 end

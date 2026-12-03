@@ -27,6 +27,7 @@ defmodule Modbuv.Tcp.Server.Handler do
       model_pid: opts.model_pid,
       parent_pid: opts.parent_pid,
       fc_map: opts.fc_map,
+      timeout: Map.get(opts, :timeout, :infinity),
       buffer: <<>>
     }
 
@@ -36,23 +37,33 @@ defmodule Modbuv.Tcp.Server.Handler do
   @impl true
   def handle_info(:socket_ready, state) do
     :inet.setopts(state.socket, active: :once)
-    {:noreply, state}
+    {:noreply, state, state.timeout}
   end
 
   def handle_info({:tcp, _socket, data}, state) do
     {adus, buffer} = Tcp.split_adus(state.buffer <> data)
     Enum.each(adus, &handle_adu(&1, state))
     :inet.setopts(state.socket, active: :once)
-    {:noreply, %{state | buffer: buffer}}
+    {:noreply, %{state | buffer: buffer}, state.timeout}
   end
 
   def handle_info({:set_fc_map, new_fc_map}, state) when is_map(new_fc_map) do
-    {:noreply, %{state | fc_map: new_fc_map}}
+    {:noreply, %{state | fc_map: new_fc_map}, state.timeout}
+  end
+
+  def handle_info(:timeout, state) do
+    {:stop, :normal, state}
   end
 
   def handle_info({:tcp_closed, _socket}, state), do: {:stop, :normal, state}
   def handle_info({:tcp_error, _socket, _reason}, state), do: {:stop, :normal, state}
-  def handle_info(_message, state), do: {:noreply, state}
+  def handle_info(_message, state), do: {:noreply, state, state.timeout}
+
+  @impl true
+  def terminate(_reason, state) do
+    :gen_tcp.close(state.socket)
+    :ok
+  end
 
   defp handle_adu(adu, state) do
     started = System.monotonic_time()

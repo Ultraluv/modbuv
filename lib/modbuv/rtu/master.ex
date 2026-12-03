@@ -89,6 +89,10 @@ defmodule Modbuv.Rtu.Master do
   @impl true
   def handle_call(:state, _from, state), do: {:reply, state, state}
 
+  def handle_call(:open, _from, %__MODULE__{status: :open} = state) do
+    {:reply, :ok, state}
+  end
+
   def handle_call(:open, _from, %__MODULE__{} = state) do
     {:reply, :ok,
      %{state | status: open_uart(state.transport, state.uart_pid, state.tty, state.uart_opts)}}

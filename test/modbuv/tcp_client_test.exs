@@ -143,4 +143,34 @@ defmodule Modbuv.TcpClientTest do
     Client.stop(c)
     Server.stop(s)
   end
+
+  test "passive client rejects second request with :busy while one is in flight" do
+    {s, port} = server()
+    c = client(port)
+
+    assert :ok = Client.request(c, {1, {3, :r, :reg}, 0, 1})
+    assert {:error, :busy} = Client.request(c, {1, {3, :r, :reg}, 0, 1})
+    assert {:ok, [10]} = Client.confirmation(c)
+
+    Client.stop(c)
+    Server.stop(s)
+  end
+
+  test "active client times out unanswered request and cleans up pending state" do
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+
+    c = client(port, active: true, d_pid: self(), timeout: 60)
+    {:ok, sock} = :gen_tcp.accept(listen)
+
+    req = {1, {3, :r, :reg}, 0, 1}
+    assert :ok = Client.request(c, req)
+    assert_receive {:modbuv_tcp, ^req, {:error, :timeout}}, 500
+    assert Client.state(c).pending_msg == %{}
+    assert Client.state(c).pending_started == %{}
+
+    :gen_tcp.close(sock)
+    :gen_tcp.close(listen)
+    Client.stop(c)
+  end
 end

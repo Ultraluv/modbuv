@@ -31,9 +31,9 @@ defmodule Modbuv.Telemetry do
   * `[:modbuv, :server, :listen, :stop]` — emitted on every TCP server bind/listen attempt.
     * Measurements: `%{duration: native, monotonic_time: native}`
     * Metadata: `%{transport: :tcp, role: :server, bind_ip: term(), port: integer(), fc_map_mode: :merge | :replace | term(), result: :ok | :error, reason: term() | nil}`
-  * `[:modbuv, :server, :request, :stop]` — emitted when a TCP server handler finishes serving a request or returning an exception.
+  * `[:modbuv, :server, :request, :stop]` — emitted when a TCP server handler or RTU slave finishes serving a request or returning an exception.
     * Measurements: `%{duration: native, monotonic_time: native}`
-    * Metadata: `%{transport: :tcp, role: :server, slave: integer(), fc: integer(), start_address: integer() | nil, quantity: integer() | nil, transaction_id: integer(), result: :ok | :exception | :error, reason: term() | nil, exception_code: integer() | nil}`
+    * Metadata: `%{transport: :tcp | :rtu, role: :server | :slave, slave: integer(), fc: integer(), start_address: integer() | nil, quantity: integer() | nil, result: :ok | :exception | :error, reason: term() | nil, exception_code: integer() | nil}` plus `transaction_id` (TCP) or `tty` (RTU).
   * `[:modbuv, :model, :put_registers, :stop]` — emitted on every `put_registers/5` local model update on TCP Server or RTU Slave.
     * Measurements: `%{duration: native, monotonic_time: native, quantity: non_neg_integer()}`
     * Metadata: `%{transport: :tcp | :rtu, role: :server | :slave, unit: term(), region: term(), start_address: term(), quantity: non_neg_integer(), result: :ok | :error, reason: term() | nil}`

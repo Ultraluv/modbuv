@@ -203,10 +203,10 @@ defmodule Modbuv.Rtu.Transport.Virtual do
         bus
 
       is_binary(tty) && String.starts_with?(tty, "virtual:") ->
-        String.replace_prefix(tty, "virtual:", "") |> String.to_atom()
+        String.replace_prefix(tty, "virtual:", "")
 
       is_binary(tty) && String.starts_with?(tty, "loopback:") ->
-        String.replace_prefix(tty, "loopback:", "") |> String.to_atom()
+        String.replace_prefix(tty, "loopback:", "")
 
       true ->
         VirtualBus.default_name()

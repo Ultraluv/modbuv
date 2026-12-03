@@ -67,4 +67,13 @@ defmodule Modbuv.Rtu.VirtualBusTest do
 
     assert VirtualBus.peers(bus) == []
   end
+
+  test "supports dynamic string bus names without creating atoms" do
+    bus_str = "no_atom_bus_#{System.unique_integer([:positive])}"
+    assert :ok = VirtualBus.attach(bus_str, self())
+    assert self() in VirtualBus.peers(bus_str)
+    assert :ok = VirtualBus.detach(bus_str, self())
+
+    assert_raise ArgumentError, fn -> String.to_existing_atom(bus_str) end
+  end
 end

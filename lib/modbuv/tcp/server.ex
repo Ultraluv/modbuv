@@ -9,7 +9,7 @@ defmodule Modbuv.Tcp.Server do
   alias Modbuv.{FcMap, Model.Shared, Telemetry}
   alias Modbuv.Tcp.Server.{Handler, Supervisor}
 
-  @doc "Starts the TCP server GenServer. `params` must include `:model` and may include `:port`, `:bind_ip`, `:timeout`, `:active`, `:fc_map`, `:fc_map_mode` (`:merge` or `:replace`), and `:sup_opts`."
+  @doc "Starts the TCP server GenServer. `params` must include `:model` and may include `:port`, `:bind_ip`, `:timeout`, `:idle_timeout` (default `:infinity`), `:active`, `:fc_map`, `:fc_map_mode` (`:merge` or `:replace`), and `:sup_opts`."
   @spec start_link(keyword(), keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(params, gen_opts \\ []) do
     GenServer.start_link(__MODULE__, {params, self()}, gen_opts)
@@ -56,6 +56,7 @@ defmodule Modbuv.Tcp.Server do
   def init({params, parent_pid}) do
     port = Keyword.get(params, :port, 502)
     timeout = Keyword.get(params, :timeout, 5_000)
+    idle_timeout = Keyword.get(params, :idle_timeout, :infinity)
     model = Keyword.fetch!(params, :model)
     active = Keyword.get(params, :active, false)
     parent_pid = if active, do: parent_pid
@@ -76,7 +77,7 @@ defmodule Modbuv.Tcp.Server do
 
       {:ok, acceptor} =
         Task.start_link(fn ->
-          accept_loop(listen, sup, model_pid, parent_pid, server_pid, fc_map)
+          accept_loop(listen, sup, model_pid, parent_pid, server_pid, fc_map, idle_timeout)
         end)
 
       state = %{
@@ -88,7 +89,8 @@ defmodule Modbuv.Tcp.Server do
         model_pid: model_pid,
         parent_pid: parent_pid,
         fc_map: fc_map,
-        timeout: timeout
+        timeout: timeout,
+        idle_timeout: idle_timeout
       }
 
       {:ok, state}
@@ -163,7 +165,7 @@ defmodule Modbuv.Tcp.Server do
     :ok
   end
 
-  defp accept_loop(listen, sup, model_pid, parent_pid, server_pid, current_fc_map) do
+  defp accept_loop(listen, sup, model_pid, parent_pid, server_pid, current_fc_map, timeout) do
     case :gen_tcp.accept(listen) do
       {:ok, socket} ->
         latest_fc_map =
@@ -173,17 +175,35 @@ defmodule Modbuv.Tcp.Server do
             _, _ -> current_fc_map
           end
 
-        args = %{model_pid: model_pid, parent_pid: parent_pid, fc_map: latest_fc_map}
-        {:ok, handler} = DynamicSupervisor.start_child(sup, {Handler, {socket, args}})
-        :ok = :gen_tcp.controlling_process(socket, handler)
-        send(handler, :socket_ready)
-        accept_loop(listen, sup, model_pid, parent_pid, server_pid, latest_fc_map)
+        args = %{
+          model_pid: model_pid,
+          parent_pid: parent_pid,
+          fc_map: latest_fc_map,
+          timeout: timeout
+        }
+
+        case DynamicSupervisor.start_child(sup, {Handler, {socket, args}}) do
+          {:ok, handler} ->
+            case :gen_tcp.controlling_process(socket, handler) do
+              :ok ->
+                send(handler, :socket_ready)
+
+              {:error, _reason} ->
+                :gen_tcp.close(socket)
+                DynamicSupervisor.terminate_child(sup, handler)
+            end
+
+          {:error, _reason} ->
+            :gen_tcp.close(socket)
+        end
+
+        accept_loop(listen, sup, model_pid, parent_pid, server_pid, latest_fc_map, timeout)
 
       {:error, :closed} ->
         :ok
 
       {:error, _reason} ->
-        accept_loop(listen, sup, model_pid, parent_pid, server_pid, current_fc_map)
+        accept_loop(listen, sup, model_pid, parent_pid, server_pid, current_fc_map, timeout)
     end
   end
 

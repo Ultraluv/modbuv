@@ -780,9 +780,20 @@ defmodule Modbuv.TelemetryTest do
                     }},
                    500
 
-    # 5. RTU Slave put_registers also emits model:put_registers:stop
+    # 5. RTU Slave put_registers and request handling emit telemetry
     bus = "slave_put_telem_#{System.unique_integer([:positive])}"
-    {:ok, slave} = Slave.start_link(tty: "virtual:#{bus}", model: model)
+    tty = "virtual:#{bus}"
+
+    {:ok, slave} =
+      Slave.start_link(
+        tty: tty,
+        model: model,
+        fc_map_mode: :replace,
+        fc_map: %{3 => {:r, :reg, :hr}, 4 => {:r, :reg, :ir}}
+      )
+
+    {:ok, master} = Master.start_link(tty: tty, timeout: 1_000)
+
     assert :ok = Slave.put_registers(slave, 1, :hr, 0, [77, 88])
 
     assert_receive {:telemetry, [:modbuv, :model, :put_registers, :stop], _,
@@ -798,6 +809,39 @@ defmodule Modbuv.TelemetryTest do
                     }},
                    500
 
+    assert {:ok, [77, 88]} = Master.request(master, {1, {3, :r, :reg}, 0, 2})
+
+    assert_receive {:telemetry, [:modbuv, :server, :request, :stop], _,
+                    %{
+                      transport: :rtu,
+                      role: :slave,
+                      tty: ^tty,
+                      slave: 1,
+                      fc: 3,
+                      start_address: 0,
+                      quantity: 2,
+                      result: :ok,
+                      reason: nil,
+                      exception_code: nil
+                    }},
+                   500
+
+    assert {:error, :efun} = Master.request(master, {1, {6, :w, :reg}, 0, 99})
+
+    assert_receive {:telemetry, [:modbuv, :server, :request, :stop], _,
+                    %{
+                      transport: :rtu,
+                      role: :slave,
+                      tty: ^tty,
+                      slave: 1,
+                      fc: 6,
+                      result: :exception,
+                      reason: :efun,
+                      exception_code: 1
+                    }},
+                   500
+
+    Master.stop(master)
     Slave.stop(slave)
     Client.stop(c)
     Server.stop(s)

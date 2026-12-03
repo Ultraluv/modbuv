@@ -132,6 +132,11 @@ defmodule Modbuv.Tcp.Client do
     {:reply, {:error, :closed}, state}
   end
 
+  def handle_call({:request, _frame}, _from, %__MODULE__{active: false, cmd: cmd} = state)
+      when cmd != nil do
+    {:reply, {:error, :busy}, state}
+  end
+
   def handle_call({:request, frame}, _from, state) do
     sent = state.transid
     adu = Tcp.pack_req(frame, sent)
@@ -148,8 +153,15 @@ defmodule Modbuv.Tcp.Client do
     case :gen_tcp.send(state.socket, adu) do
       :ok ->
         if state.active do
+          timer_ref =
+            if is_integer(state.timeout) and state.timeout > 0 do
+              Process.send_after(self(), {:active_timeout, sent}, state.timeout)
+            else
+              nil
+            end
+
           pending = Map.put(state.pending_msg, sent, frame)
-          pending_started = Map.put(state.pending_started, sent, {started, meta})
+          pending_started = Map.put(state.pending_started, sent, {started, meta, timer_ref})
 
           new_state = %{
             state
@@ -195,6 +207,10 @@ defmodule Modbuv.Tcp.Client do
   end
 
   def handle_call(:flush, _from, state) do
+    Enum.each(state.pending_started, fn {_transid, {_started, _meta, timer_ref}} ->
+      cancel_timer(timer_ref)
+    end)
+
     {:reply, {:ok, state.pending_msg}, %{state | pending_msg: %{}, pending_started: %{}}}
   end
 
@@ -203,6 +219,30 @@ defmodule Modbuv.Tcp.Client do
     {adus, buffer} = Tcp.split_adus(state.buffer <> data)
     new_state = Enum.reduce(adus, %{state | buffer: buffer}, &process_adu/2)
     {:noreply, new_state}
+  end
+
+  def handle_info({:active_timeout, transid}, state) do
+    case Map.pop(state.pending_msg, transid) do
+      {nil, _pending_msg} ->
+        {:noreply, state}
+
+      {frame, new_pending_msg} ->
+        {entry, new_pending_started} = Map.pop(state.pending_started, transid)
+
+        case entry do
+          {started, meta, _timer_ref} ->
+            Telemetry.stop(meta, started, {:error, :timeout}, stage: :response)
+
+          nil ->
+            :ok
+        end
+
+        if is_pid(state.d_pid) do
+          send(state.d_pid, {:modbuv_tcp, frame, {:error, :timeout}})
+        end
+
+        {:noreply, %{state | pending_msg: new_pending_msg, pending_started: new_pending_started}}
+    end
   end
 
   def handle_info({:tcp_closed, _socket}, state),
@@ -233,8 +273,12 @@ defmodule Modbuv.Tcp.Client do
         {entry, new_pending_started} = Map.pop(state.pending_started, transid)
 
         case entry do
-          {started, meta} -> Telemetry.stop(meta, started, result, stage: :response)
-          nil -> :ok
+          {started, meta, timer_ref} ->
+            cancel_timer(timer_ref)
+            Telemetry.stop(meta, started, result, stage: :response)
+
+          nil ->
+            :ok
         end
 
         send(state.d_pid, {:modbuv_tcp, frame, result})
@@ -383,7 +427,8 @@ defmodule Modbuv.Tcp.Client do
       Telemetry.stop(state.req_meta, state.req_started_at, inflight_result, stage: :response)
     end
 
-    Enum.each(state.pending_started, fn {_transid, {started, meta}} ->
+    Enum.each(state.pending_started, fn {_transid, {started, meta, timer_ref}} ->
+      cancel_timer(timer_ref)
       Telemetry.stop(meta, started, inflight_result, stage: :response)
     end)
 
@@ -403,4 +448,7 @@ defmodule Modbuv.Tcp.Client do
         buffer: <<>>
     }
   end
+
+  defp cancel_timer(ref) when is_reference(ref), do: Process.cancel_timer(ref)
+  defp cancel_timer(_ref), do: :ok
 end

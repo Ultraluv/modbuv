@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.10 - 2026-12-03
+
+### Improvements
+- **RTU Master Idempotent Open**: `Modbuv.Rtu.Master.open/1` now returns `:ok` without reopening when already `:open`, preventing accidental `:ebusy` transitions.
+- **RTU Slave Request Telemetry**: `Modbuv.Rtu.Slave` now emits `[:modbuv, :server, :request, :stop]` (with `transport: :rtu, role: :slave, tty`) for normal responses, whitelist rejections (`:efun`), address exceptions (`:eaddr`), and serial write failures.
+- **TCP Server Resilience**: Hardened `accept_loop` against `:max_children` and immediate client disconnect errors so individual connection failures cannot crash the server, fixed `Supervisor` forwarding of `sup_opts` (`:max_children`, `:max_restarts`, `:max_seconds`), and added optional `:idle_timeout` (default `:infinity`) to reclaim idle TCP connections without disrupting slow-polling SCADA masters.
+- **TCP Client Guardrails**: Added passive-mode `:busy` guard when a request is already in flight and per-request timeout cleanup in active mode (delivering `{:error, :timeout}` and emitting a single `request:stop`).
+- **VirtualBus Atom Safety**: Resolved `"virtual:<name>"` / `"loopback:<name>"` bus names via `:global` term keys without dynamically calling `String.to_atom/1`.
+
 ## 0.1.9 - 2026-12-03
 
 ### Features

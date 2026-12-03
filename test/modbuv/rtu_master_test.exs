@@ -81,4 +81,13 @@ defmodule Modbuv.RtuMasterTest do
     assert :ok = Master.stop(pid)
     assert_receive {:DOWN, ^ref, :process, ^uart_pid, _reason}, 500
   end
+
+  test "calling open/1 when already open is idempotent" do
+    bus = "master_open_idempotent_#{System.unique_integer([:positive])}"
+    {:ok, pid} = Master.start_link(tty: "virtual:#{bus}", timeout: 50)
+    assert Master.state(pid).status == :open
+    assert :ok = Master.open(pid)
+    assert Master.state(pid).status == :open
+    Master.stop(pid)
+  end
 end

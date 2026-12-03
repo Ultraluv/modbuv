@@ -32,7 +32,7 @@ Add `modbuv` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:modbuv, "~> 0.1.9"}
+    {:modbuv, "~> 0.1.10"}
   ]
 end
 ```
@@ -315,7 +315,7 @@ Modbuv.CRC.crc(<<0x01, 0x03, 0x00, 0x00, 0x00, 0x01>>) # => 0x0A84
   - `[:modbuv, :serial, :open, :stop]` — emitted on every RTU serial open attempt (`role: :master | :slave`, `tty`, `result`, normalized `reason: :permission_denied | :not_found | :busy | ...`, `raw_reason`, `duration`).
 - **Server & Model Lifecycle**
   - `[:modbuv, :server, :listen, :stop]` — emitted on every TCP server bind/listen attempt (`bind_ip`, `port`, `fc_map_mode`, `result: :ok | :error`, `reason`, `duration`).
-  - `[:modbuv, :server, :request, :stop]` — emitted when a TCP server handler completes a request or returns a Modbus exception (`slave`, `fc`, `start_address`, `quantity`, `transaction_id`, `result: :ok | :exception | :error`, `reason`, `exception_code`, `duration`).
+  - `[:modbuv, :server, :request, :stop]` — emitted when a TCP server handler or RTU slave completes a request or returns a Modbus exception (`transport: :tcp | :rtu`, `role: :server | :slave`, `slave`, `fc`, `start_address`, `quantity`, `transaction_id` / `tty`, `result: :ok | :exception | :error`, `reason`, `exception_code`, `duration`).
   - `[:modbuv, :model, :put_registers, :stop]` — emitted on every `Server.put_registers/5` or `Slave.put_registers/5` call (`transport`, `role`, `unit`, `region`, `start_address`, `quantity`, `result`, `reason`, `duration`).
 - **Request Lifecycle**
   - `[:modbuv, :request, :start]` — emitted immediately before a request enters the transport send attempt.

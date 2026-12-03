@@ -16,7 +16,14 @@ defmodule Modbuv.Rtu.VirtualBus do
   @doc "Starts a virtual bus GenServer with the given options."
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name, @default_name)
-    GenServer.start_link(__MODULE__, :ok, name: name)
+
+    gen_name =
+      case name do
+        bin when is_binary(bin) -> {:global, {__MODULE__, bin}}
+        other -> other
+      end
+
+    GenServer.start_link(__MODULE__, :ok, name: gen_name)
   end
 
   @doc "Retrieves the virtual bus process or starts one if not already running."
@@ -26,17 +33,21 @@ defmodule Modbuv.Rtu.VirtualBus do
     if Process.alive?(bus_pid), do: {:ok, bus_pid}, else: {:error, :dead}
   end
 
-  def get_or_start(bus_name) when is_atom(bus_name) do
-    case Process.whereis(bus_name) do
+  def get_or_start(bus_name) when is_atom(bus_name) or is_binary(bus_name) do
+    case resolve_pid(bus_name) do
       pid when is_pid(pid) ->
-        if Process.alive?(pid), do: {:ok, pid}, else: start_link(name: bus_name)
+        if Process.alive?(pid), do: {:ok, pid}, else: start_named(bus_name)
 
       nil ->
-        case start_link(name: bus_name) do
-          {:ok, pid} -> {:ok, pid}
-          {:error, {:already_started, pid}} -> {:ok, pid}
-          err -> err
-        end
+        start_named(bus_name)
+    end
+  end
+
+  defp start_named(bus_name) do
+    case start_link(name: bus_name) do
+      {:ok, pid} -> {:ok, pid}
+      {:error, {:already_started, pid}} -> {:ok, pid}
+      err -> err
     end
   end
 
@@ -129,6 +140,36 @@ defmodule Modbuv.Rtu.VirtualBus do
   def handle_info(_other, state), do: {:noreply, state}
 
   defp resolve_pid(bus) when is_pid(bus), do: bus
-  defp resolve_pid(bus) when is_atom(bus), do: Process.whereis(bus)
+
+  defp resolve_pid(bus) when is_atom(bus) do
+    case Process.whereis(bus) do
+      pid when is_pid(pid) ->
+        pid
+
+      nil ->
+        case :global.whereis_name({__MODULE__, Atom.to_string(bus)}) do
+          pid when is_pid(pid) -> pid
+          :undefined -> nil
+        end
+    end
+  end
+
+  defp resolve_pid(bus) when is_binary(bus) do
+    case :global.whereis_name({__MODULE__, bus}) do
+      pid when is_pid(pid) ->
+        pid
+
+      :undefined ->
+        resolve_existing_atom_pid(bus)
+    end
+  end
+
   defp resolve_pid(_), do: nil
+
+  defp resolve_existing_atom_pid(bus) do
+    atom = String.to_existing_atom(bus)
+    Process.whereis(atom)
+  rescue
+    ArgumentError -> nil
+  end
 end
