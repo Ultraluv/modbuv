@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.14 - 2026-12-04
 
 - Added per-unit function-code maps for TCP request decoding and RTU framing and decoding.
 - Synchronous read and write callbacks can return `:illegal_function` to send Modbus exception 01.
 - Apply read quantity limits by mapped region on TCP and RTU, including custom function codes.
+- Added optional `telemetry_context` metadata passthrough across `Modbuv.Tcp.Client`, `Modbuv.Tcp.Server` (including per-connection handlers), `Modbuv.Rtu.Master`, `Modbuv.Rtu.Slave`, and per-request `Client.request/3` & `Master.request/3` options, merged underneath native library fields.
 
 ## 0.1.13 - 2026-12-03
 

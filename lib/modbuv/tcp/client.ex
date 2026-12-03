@@ -54,8 +54,13 @@ defmodule Modbuv.Tcp.Client do
   def state(pid), do: GenServer.call(pid, :state)
 
   @doc "Sends a Modbus frame to the server. In passive mode call `confirmation/1` afterward to receive the result; in active mode returns `:ok` immediately."
-  @spec request(pid(), tuple()) :: :ok | {:error, term()}
-  def request(pid, frame), do: GenServer.call(pid, {:request, frame})
+  @spec request(pid(), tuple(), keyword()) :: :ok | {:error, term()}
+  def request(pid, frame, opts \\ []) when is_list(opts) do
+    case Keyword.get(opts, :telemetry_context) do
+      nil -> GenServer.call(pid, {:request, frame})
+      ctx -> GenServer.call(pid, {:request, frame, Telemetry.normalize_context(ctx)})
+    end
+  end
 
   @doc "Waits for and parses the server response for the last `request/2` call in passive mode. Returns `:error` if used in active mode."
   @spec confirmation(pid()) :: :ok | {:ok, list()} | {:error, term()} | :error
@@ -67,6 +72,8 @@ defmodule Modbuv.Tcp.Client do
 
   @impl true
   def init(params) do
+    Telemetry.put_context(Keyword.get(params, :telemetry_context))
+
     state = %__MODULE__{
       ip: Keyword.get(params, :ip, {127, 0, 0, 1}),
       tcp_port: Keyword.get(params, :tcp_port, 502),
@@ -82,6 +89,10 @@ defmodule Modbuv.Tcp.Client do
 
   @impl true
   def handle_call({:configure, params}, _from, %__MODULE__{status: :closed} = state) do
+    if Keyword.has_key?(params, :telemetry_context) do
+      Telemetry.put_context(Keyword.get(params, :telemetry_context))
+    end
+
     new_state = %__MODULE__{
       state
       | ip: Keyword.get(params, :ip, state.ip),
@@ -135,12 +146,29 @@ defmodule Modbuv.Tcp.Client do
     {:reply, {:error, :closed}, state}
   end
 
+  def handle_call({:request, _frame, _req_ctx}, _from, %{status: :closed} = state) do
+    {:reply, {:error, :closed}, state}
+  end
+
   def handle_call({:request, _frame}, _from, %__MODULE__{active: false, cmd: cmd} = state)
       when cmd != nil do
     {:reply, {:error, :busy}, state}
   end
 
-  def handle_call({:request, frame}, _from, state) do
+  def handle_call(
+        {:request, _frame, _req_ctx},
+        _from,
+        %__MODULE__{active: false, cmd: cmd} = state
+      )
+      when cmd != nil do
+    {:reply, {:error, :busy}, state}
+  end
+
+  def handle_call({:request, frame}, from, state) do
+    handle_call({:request, frame, %{}}, from, state)
+  end
+
+  def handle_call({:request, frame, req_ctx}, _from, state) do
     case allocate_transid(state) do
       {:error, :busy} ->
         {:reply, {:error, :busy}, state}
@@ -150,10 +178,13 @@ defmodule Modbuv.Tcp.Client do
         req_mode = if state.active, do: :active, else: :passive
 
         meta =
-          Telemetry.request_metadata(:tcp, :client, req_mode, frame, %{
-            connection_id: state.connection_id,
-            transaction_id: sent
-          })
+          Telemetry.merge_context(
+            req_ctx,
+            Telemetry.request_metadata(:tcp, :client, req_mode, frame, %{
+              connection_id: state.connection_id,
+              transaction_id: sent
+            })
+          )
 
         started = Telemetry.start(meta)
 

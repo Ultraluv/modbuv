@@ -32,7 +32,7 @@ Add `modbuv` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:modbuv, "~> 0.1.13"}
+    {:modbuv, "~> 0.1.14"}
   ]
 end
 ```
@@ -436,6 +436,7 @@ Modbuv.CRC.crc(<<0x01, 0x03, 0x00, 0x00, 0x00, 0x01>>) # => 0x0A84
     - `result`: `:ok`, `:timeout`, `:exception`, `:closed`, or `:error`
     - `reason`: `nil` on `:ok`, or the underlying error/exception atom
     - `exception_code`: Modbus exception code (`1..11`) when `result == :exception`, otherwise `nil`
+- **Telemetry Context (`telemetry_context`)**: Pass an optional flat scalar `telemetry_context: %{...}` map to `Modbuv.Tcp.Client.start_link/2`, `Modbuv.Tcp.Server.start_link/2`, `Modbuv.Rtu.Master.start_link/2`, `Modbuv.Rtu.Slave.start_link/2`, or per-request via `Client.request/3` / `Master.request/3`. Caller context is merged underneath native library metadata so keys such as `:result`, `:stage`, and `:reason` are never overwritten.
 
 ```elixir
 :telemetry.attach(

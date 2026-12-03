@@ -42,11 +42,57 @@ defmodule Modbuv.Telemetry do
   alias Modbuv.Codec
 
   @closed_reasons [:closed, :econnreset, :enotconn, :epipe]
+  @context_key :modbuv_telemetry_context
+
+  @doc """
+  Normalizes an optional caller-supplied `telemetry_context` map to flat scalar values.
+  """
+  @spec normalize_context(term()) :: map()
+  def normalize_context(ctx) when is_map(ctx) and not is_struct(ctx) do
+    for {k, v} <- ctx,
+        is_atom(k) or is_binary(k),
+        is_binary(v) or is_atom(v) or is_number(v) or is_boolean(v),
+        into: %{} do
+      {k, v}
+    end
+  end
+
+  def normalize_context(_), do: %{}
+
+  @doc false
+  @spec put_context(term()) :: map()
+  def put_context(ctx) do
+    normalized = normalize_context(ctx)
+
+    if map_size(normalized) == 0 do
+      Process.delete(@context_key)
+    else
+      Process.put(@context_key, normalized)
+    end
+
+    normalized
+  end
+
+  @doc false
+  @spec merge_context(map() | nil, map()) :: map()
+  def merge_context(nil, metadata), do: metadata
+
+  def merge_context(context, metadata) when is_map(context) and map_size(context) == 0,
+    do: metadata
+
+  def merge_context(context, metadata) when is_map(context) and is_map(metadata),
+    do: Map.merge(context, metadata)
+
+  def merge_context(_, metadata), do: metadata
+
+  defp emit(event, measurements, metadata) do
+    :telemetry.execute(event, measurements, merge_context(Process.get(@context_key), metadata))
+  end
 
   @doc false
   @spec start(map()) :: integer()
   def start(metadata) do
-    :telemetry.execute(
+    emit(
       [:modbuv, :request, :start],
       %{system_time: System.system_time(:native)},
       metadata
@@ -76,7 +122,7 @@ defmodule Modbuv.Telemetry do
         extra_measurements
       )
 
-    :telemetry.execute([:modbuv, :request, :stop], measurements, stop_metadata)
+    emit([:modbuv, :request, :stop], measurements, stop_metadata)
   end
 
   @doc false
@@ -96,7 +142,7 @@ defmodule Modbuv.Telemetry do
       |> Map.put(:result, status)
       |> Map.put(:reason, reason)
 
-    :telemetry.execute(
+    emit(
       [:modbuv, :connection, :connect, :stop],
       %{duration: now - started_at, monotonic_time: now},
       metadata
@@ -111,7 +157,7 @@ defmodule Modbuv.Telemetry do
       |> Map.put(:reason, reason)
       |> Map.put(:inflight_count, inflight_count)
 
-    :telemetry.execute(
+    emit(
       [:modbuv, :connection, :closed],
       %{system_time: System.system_time(:native)},
       metadata
@@ -138,7 +184,7 @@ defmodule Modbuv.Telemetry do
       raw_reason: raw_reason
     }
 
-    :telemetry.execute(
+    emit(
       [:modbuv, :serial, :open, :stop],
       %{duration: now - started_at, monotonic_time: now},
       metadata
@@ -172,7 +218,7 @@ defmodule Modbuv.Telemetry do
       reason: reason
     }
 
-    :telemetry.execute(
+    emit(
       [:modbuv, :server, :listen, :stop],
       %{duration: now - started_at, monotonic_time: now},
       metadata
@@ -191,7 +237,7 @@ defmodule Modbuv.Telemetry do
       |> Map.put(:reason, reason)
       |> Map.put(:exception_code, exception_code)
 
-    :telemetry.execute(
+    emit(
       [:modbuv, :server, :request, :stop],
       %{duration: now - started_at, monotonic_time: now},
       stop_metadata
@@ -230,7 +276,7 @@ defmodule Modbuv.Telemetry do
       reason: reason
     }
 
-    :telemetry.execute(
+    emit(
       [:modbuv, :model, :put_registers, :stop],
       %{duration: now - started_at, monotonic_time: now, quantity: quantity},
       metadata

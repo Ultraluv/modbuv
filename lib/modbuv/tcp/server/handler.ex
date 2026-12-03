@@ -22,6 +22,8 @@ defmodule Modbuv.Tcp.Server.Handler do
 
   @impl true
   def init({socket, opts}) do
+    Telemetry.put_context(Map.get(opts, :telemetry_context))
+
     state = %{
       socket: socket,
       model_pid: opts.model_pid,

@@ -79,6 +79,7 @@ defmodule Modbuv.Rtu.Slave do
 
   @impl true
   def init({params, parent_pid}) do
+    Telemetry.put_context(Keyword.get(params, :telemetry_context))
     active = Keyword.get(params, :active, false)
     tty = Keyword.fetch!(params, :tty)
     model = Keyword.fetch!(params, :model)

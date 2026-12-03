@@ -55,10 +55,14 @@ defmodule Modbuv.Rtu.Master do
   def close(pid), do: GenServer.call(pid, :close)
 
   @doc "Packs and sends a Modbus frame over RTU. In passive mode blocks until the slave responds; in active mode returns `:ok` and delivers the result to `parent_pid`."
-  @spec request(pid(), tuple()) :: :ok | {:ok, list()} | {:error, term()}
-  def request(pid, frame) do
+  @spec request(pid(), tuple(), keyword()) :: :ok | {:ok, list()} | {:error, term()}
+  def request(pid, frame, opts \\ []) when is_list(opts) do
     adu = Rtu.pack_req(frame)
-    GenServer.call(pid, {:request, frame, adu}, :infinity)
+
+    case Keyword.get(opts, :telemetry_context) do
+      nil -> GenServer.call(pid, {:request, frame, adu}, :infinity)
+      ctx -> GenServer.call(pid, {:request, frame, adu, Telemetry.normalize_context(ctx)}, :infinity)
+    end
   end
 
   @doc "Re-reads the UART for the last sent command in passive mode. Returns `nil` if no command has been sent yet, or `:error` in active mode."
@@ -67,6 +71,7 @@ defmodule Modbuv.Rtu.Master do
 
   @impl true
   def init({params, parent_pid}) do
+    Telemetry.put_context(Keyword.get(params, :telemetry_context))
     active = Keyword.get(params, :active, false)
     tty = Keyword.fetch!(params, :tty)
     timeout = Keyword.get(params, :timeout, 5_000)
@@ -133,14 +138,33 @@ defmodule Modbuv.Rtu.Master do
     {:reply, {:error, :closed}, state}
   end
 
+  def handle_call({:request, _frame, _adu, _req_ctx}, _from, %__MODULE__{status: :closed} = state) do
+    {:reply, {:error, :closed}, state}
+  end
+
   def handle_call({:request, _frame, _adu}, _from, %__MODULE__{cmd: cmd} = state)
       when cmd != nil do
     {:reply, {:error, :busy}, state}
   end
 
-  def handle_call({:request, frame, adu}, _from, %__MODULE__{} = state) do
+  def handle_call({:request, _frame, _adu, _req_ctx}, _from, %__MODULE__{cmd: cmd} = state)
+      when cmd != nil do
+    {:reply, {:error, :busy}, state}
+  end
+
+  def handle_call({:request, frame, adu}, from, %__MODULE__{} = state) do
+    handle_call({:request, frame, adu, %{}}, from, state)
+  end
+
+  def handle_call({:request, frame, adu, req_ctx}, _from, %__MODULE__{} = state) do
     maybe_wait_retry_quiet(state)
-    metadata = Telemetry.request_metadata(:rtu, :master, mode(state), frame, %{tty: state.tty})
+
+    metadata =
+      Telemetry.merge_context(
+        req_ctx,
+        Telemetry.request_metadata(:rtu, :master, mode(state), frame, %{tty: state.tty})
+      )
+
     started = Telemetry.start(metadata)
 
     with :ok <- state.transport.flush(state.uart_pid),

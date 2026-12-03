@@ -68,6 +68,7 @@ defmodule Modbuv.Tcp.Server do
 
   @impl true
   def init({params, parent_pid}) do
+    telemetry_context = Telemetry.put_context(Keyword.get(params, :telemetry_context))
     port = Keyword.get(params, :port, 502)
     timeout = Keyword.get(params, :timeout, 5_000)
     idle_timeout = Keyword.get(params, :idle_timeout, :infinity)
@@ -105,7 +106,8 @@ defmodule Modbuv.Tcp.Server do
         write_callback: Keyword.get(params, :write_callback),
         unknown_unit: unknown_unit,
         unit_fc_maps: unit_fc_maps,
-        fc_map_table: fc_map_table
+        fc_map_table: fc_map_table,
+        telemetry_context: telemetry_context
       }
 
       {:ok, acceptor} =
