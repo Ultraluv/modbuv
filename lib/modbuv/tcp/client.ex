@@ -39,7 +39,7 @@ defmodule Modbuv.Tcp.Client do
 
   @doc "Opens a TCP connection to the configured host and port. Returns `:ok` on success or `{:error, reason}` on failure."
   @spec connect(pid()) :: :ok | {:error, term()}
-  def connect(pid), do: GenServer.call(pid, :connect)
+  def connect(pid), do: GenServer.call(pid, :connect, :infinity)
 
   @doc "Closes the underlying TCP socket and resets the client state. Always returns `:ok`."
   @spec close(pid()) :: :ok
@@ -64,7 +64,7 @@ defmodule Modbuv.Tcp.Client do
 
   @doc "Waits for and parses the server response for the last `request/2` call in passive mode. Returns `:error` if used in active mode."
   @spec confirmation(pid()) :: :ok | {:ok, list()} | {:error, term()} | :error
-  def confirmation(pid), do: GenServer.call(pid, :confirmation)
+  def confirmation(pid), do: GenServer.call(pid, :confirmation, :infinity)
 
   @doc "Returns and clears the map of pending active-mode messages that have not yet been matched to a response."
   @spec flush(pid()) :: {:ok, map()}
@@ -120,7 +120,7 @@ defmodule Modbuv.Tcp.Client do
       :gen_tcp.connect(
         state.ip,
         state.tcp_port,
-        [:binary, packet: :raw, active: state.active],
+        [:binary, packet: :raw, active: state.active, nodelay: true],
         state.timeout
       )
 

@@ -59,6 +59,14 @@ defmodule Modbuv.Tcp.Server do
   @spec get_db(pid()) :: map()
   def get_db(pid), do: GenServer.call(pid, :get_db)
 
+  @doc "Returns the number of currently connected TCP client sessions."
+  @spec client_count(pid()) :: non_neg_integer()
+  def client_count(pid), do: GenServer.call(pid, :client_count)
+
+  @doc "Returns the list of currently connected TCP client peer maps."
+  @spec clients(pid()) :: [map()]
+  def clients(pid), do: GenServer.call(pid, :clients)
+
   @doc "Updates the server's function code mapping at runtime and propagates it to all active handlers. Accepts `mode: :merge | :replace` (default `:merge`)."
   @spec set_fc_map(pid(), map(), keyword()) :: :ok | {:error, term()}
   def set_fc_map(pid, overrides, opts \\ []) when is_map(overrides) and is_list(opts) do
@@ -87,6 +95,7 @@ defmodule Modbuv.Tcp.Server do
          {:ok, unit_fc_maps} <-
            FcMap.build_unit_maps(Keyword.get(params, :unit_fc_maps, %{}), 0..255),
          :ok <- RequestCallbacks.validate(params),
+         :ok <- validate_connection_callback(Keyword.get(params, :connection_callback)),
          :ok <- validate_unknown_unit(unknown_unit),
          {:ok, listen_opts, resolved_ip} <- build_listen_opts(bind_ip),
          {:ok, listen} <- :gen_tcp.listen(port, listen_opts) do
@@ -97,6 +106,14 @@ defmodule Modbuv.Tcp.Server do
       fc_map_table = :ets.new(:modbuv_tcp_fc_map, [:set, :protected, read_concurrency: true])
       :ets.insert(fc_map_table, {:fc_map, fc_map})
 
+      peers_table =
+        :ets.new(:modbuv_tcp_peers, [
+          :set,
+          :public,
+          read_concurrency: true,
+          write_concurrency: true
+        ])
+
       handler_opts = %{
         model_pid: model_pid,
         parent_pid: parent_pid,
@@ -104,6 +121,8 @@ defmodule Modbuv.Tcp.Server do
         read_registers: read_registers,
         read_callback: Keyword.get(params, :read_callback),
         write_callback: Keyword.get(params, :write_callback),
+        connection_callback: Keyword.get(params, :connection_callback),
+        peers_table: peers_table,
         unknown_unit: unknown_unit,
         unit_fc_maps: unit_fc_maps,
         fc_map_table: fc_map_table,
@@ -126,6 +145,7 @@ defmodule Modbuv.Tcp.Server do
         fc_map: fc_map,
         unit_fc_maps: unit_fc_maps,
         fc_map_table: fc_map_table,
+        peers_table: peers_table,
         timeout: timeout,
         idle_timeout: idle_timeout,
         read_registers: read_registers,
@@ -193,6 +213,20 @@ defmodule Modbuv.Tcp.Server do
     {:reply, Shared.state(state.model_pid), state}
   end
 
+  def handle_call(:client_count, _from, state) do
+    count = :ets.info(state.peers_table, :size) || 0
+    {:reply, count, state}
+  end
+
+  def handle_call(:clients, _from, state) do
+    peers =
+      state.peers_table
+      |> :ets.tab2list()
+      |> Enum.map(fn {_pid, peer} -> peer end)
+
+    {:reply, peers, state}
+  end
+
   @impl true
   def terminate(_reason, state) do
     :gen_tcp.close(state.listen)
@@ -201,6 +235,7 @@ defmodule Modbuv.Tcp.Server do
     Process.exit(state.acceptor, :kill)
     Shared.stop(state.model_pid)
     if :ets.info(state.fc_map_table) != :undefined, do: :ets.delete(state.fc_map_table)
+    if :ets.info(state.peers_table) != :undefined, do: :ets.delete(state.peers_table)
     :ok
   end
 
@@ -318,4 +353,8 @@ defmodule Modbuv.Tcp.Server do
   defp validate_unknown_unit(:ignore), do: :ok
   defp validate_unknown_unit(:gateway_target_failed_to_respond), do: :ok
   defp validate_unknown_unit(other), do: {:error, {:invalid_unknown_unit, other}}
+
+  defp validate_connection_callback(nil), do: :ok
+  defp validate_connection_callback(cb) when is_function(cb, 2), do: :ok
+  defp validate_connection_callback(other), do: {:error, {:invalid_connection_callback, other}}
 end

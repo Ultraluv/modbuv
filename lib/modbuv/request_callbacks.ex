@@ -47,7 +47,13 @@ defmodule Modbuv.RequestCallbacks do
       else: {:error, :einval}
   end
 
-  defp validate_quantity(:w, _region, _width, _count), do: :ok
+  defp validate_quantity(:w, _region, width, count) do
+    limit = if width == :bit, do: 1_968, else: 123
+
+    if is_integer(count) and count >= 1 and count <= limit,
+      do: :ok,
+      else: {:error, :einval}
+  end
 
   defp validate_address(address, quantity) when address + quantity <= 65_536, do: :ok
   defp validate_address(_address, _quantity), do: {:error, :eaddr}

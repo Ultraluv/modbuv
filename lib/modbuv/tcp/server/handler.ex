@@ -35,6 +35,10 @@ defmodule Modbuv.Tcp.Server.Handler do
       read_registers: Map.get(opts, :read_registers),
       read_callback: Map.get(opts, :read_callback),
       write_callback: Map.get(opts, :write_callback),
+      connection_callback: Map.get(opts, :connection_callback),
+      peers_table: Map.get(opts, :peers_table),
+      peer: peer_info(socket),
+      notified_connected: false,
       unknown_unit: Map.get(opts, :unknown_unit, :ignore),
       buffer: <<>>
     }
@@ -45,7 +49,9 @@ defmodule Modbuv.Tcp.Server.Handler do
   @impl true
   def handle_info(:socket_ready, state) do
     :inet.setopts(state.socket, active: :once)
-    {:noreply, state, state.timeout}
+    register_peer(state.peers_table, state.peer)
+    notify_connection(state.connection_callback, :connected, state.peer)
+    {:noreply, %{state | notified_connected: true}, state.timeout}
   end
 
   def handle_info({:tcp, _socket, data}, state) do
@@ -70,8 +76,49 @@ defmodule Modbuv.Tcp.Server.Handler do
   @impl true
   def terminate(_reason, state) do
     :gen_tcp.close(state.socket)
+    unregister_peer(state.peers_table)
+
+    if state.notified_connected do
+      notify_connection(state.connection_callback, :disconnected, state.peer)
+    end
+
     :ok
   end
+
+  defp register_peer(nil, _peer), do: :ok
+
+  defp register_peer(table, peer) do
+    :ets.insert(table, {self(), peer})
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp unregister_peer(nil), do: :ok
+
+  defp unregister_peer(table) do
+    :ets.delete(table, self())
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp peer_info(socket) do
+    case :inet.peername(socket) do
+      {:ok, {ip, port}} -> %{ip: ip, port: port}
+      _ -> %{}
+    end
+  end
+
+  defp notify_connection(cb, event, peer) when is_function(cb, 2) do
+    cb.(event, peer)
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp notify_connection(_, _, _), do: :ok
 
   defp handle_adu(adu, state) do
     Telemetry.raw_frame(:rx, :tcp, adu)

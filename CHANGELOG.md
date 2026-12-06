@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.16 - 2026-12-07
+
+### Features & Fixes
+- **TCP Server Peer Tracking & Connection Callback**:
+  - Added ETS-backed active peer tracking to `Modbuv.Tcp.Server` with `Server.client_count/1` and `Server.clients/1`.
+  - Added optional `connection_callback: (event, peer -> any())` startup option on `Modbuv.Tcp.Server.start_link/2`, invoking `(:connected | :disconnected, %{ip: ip, port: port})` while removing the peer from the ETS table before delivering `:disconnected`.
+- **TCP Client Timeout & Latency Hardening**:
+  - Passed `:infinity` as the `GenServer.call` timeout for `Modbuv.Tcp.Client.connect/1` and `confirmation/1` so configured socket timeouts above 5,000 ms no longer raise GenServer call exits or leave passive clients stuck in `:busy`.
+  - Enabled `nodelay: true` (`TCP_NODELAY`) on outbound TCP client sockets to avoid Nagle delays on small Modbus request frames.
+- **Modbus Spec Multi-Write Quantity Limits**:
+  - Enforced Modbus V1.1b3 multi-write bounds (`1..1,968` bits for FC15/bit multi-writes and `1..123` registers for FC16/register multi-writes) in both `Modbuv.Codec` request packing and `Modbuv.RequestCallbacks` server/slave validation (returning `0x03` `:einval`).
+- **RTU Serial Error & Unplug Resilience**:
+  - Updated `Modbuv.Rtu.Master.open/1` to return `{:error, reason}` when opening the serial port fails instead of always returning `:ok`.
+  - Handled fatal serial I/O errors (`:eio`, `:ebadf`, `:enodev`, `:enxio`, `:epipe`, `:closed`) by closing the port in `Modbuv.Rtu.Master` and stopping `Modbuv.Rtu.Slave` with `{:serial_error, reason}` so supervising gateways detect USB-RS485 disconnects promptly.
+
 ## 0.1.15 - 2026-12-06
 
 - Added default-off, opt-in raw wire frame telemetry `[:modbuv, :raw_frame]` via `Modbuv.Telemetry.set_raw_frame/1` and `Modbuv.Telemetry.set_raw_frame_owner/1` across `Modbuv.Tcp.Client`, `Modbuv.Tcp.Server.Handler`, `Modbuv.Rtu.Master`, and `Modbuv.Rtu.Slave` (including `:virtual` transport), merging `telemetry_context` underneath native metadata (`direction: :tx | :rx`, `transport`, `bytes`, `redacted?: false`, `summary`).

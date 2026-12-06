@@ -247,10 +247,23 @@ defmodule Modbuv.Rtu.Slave do
     {:noreply, state}
   end
 
+  @fatal_serial_errors [:eio, :ebadf, :enodev, :enxio, :epipe, :closed]
+
   def handle_info({tag, _device, {:error, reason, raw}}, state)
       when tag in [:circuits_uart, :modbuv_transport] do
     notify(state.parent_pid, {:slave_error, raw, reason})
-    {:noreply, state}
+
+    if reason in @fatal_serial_errors do
+      {:stop, {:serial_error, reason}, %{state | status: :closed}}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({tag, _device, {:error, reason}}, state)
+      when tag in [:circuits_uart, :modbuv_transport] and reason in @fatal_serial_errors do
+    notify(state.parent_pid, {:slave_error, <<>>, reason})
+    {:stop, {:serial_error, reason}, %{state | status: :closed}}
   end
 
   def handle_info({tag, _device, {:partial, data}}, state)

@@ -90,4 +90,12 @@ defmodule Modbuv.RtuMasterTest do
     assert Master.state(pid).status == :open
     Master.stop(pid)
   end
+
+  test "open/1 returns error tuple when serial device cannot be opened" do
+    {:ok, pid} = Master.start_link(tty: "/dev/nonexistent_modbuv_tty_xyz", timeout: 50)
+    assert Master.state(pid).status == :closed
+    assert {:error, _reason} = Master.open(pid)
+    assert Master.state(pid).status == :closed
+    Master.stop(pid)
+  end
 end

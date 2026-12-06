@@ -32,7 +32,7 @@ Add `modbuv` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:modbuv, "~> 0.1.15"}
+    {:modbuv, "~> 0.1.16"}
   ]
 end
 ```
@@ -159,6 +159,11 @@ model = %{
 :ok = Server.put_registers(ro_server, 1, :hr, 0, [111, 222])
 :ok = Server.put_registers(ro_server, 1, :ir, 0, [333])
 
+# Query connected TCP peers (or register `connection_callback: fn event, peer -> ... end`
+# at startup to receive `:connected` / `:disconnected` notifications with `%{ip: ip, port: port}`)
+active_count = Server.client_count(server)
+peers = Server.clients(server)
+
 # Directly update or query server DB via frame tuples (enforces fc_map)
 Server.update(server, {1, {6, :w, :reg}, 0, 99})
 [99] = Server.update(server, {1, {3, :r, :reg}, 0, 1})
@@ -260,15 +265,17 @@ server or slave waits for its result before responding to the Modbus request.
 The request map includes `:unit_id`, `:function_code`, `:region`, `:width`,
 `:address`, and `:quantity`. The region comes from `fc_map`.
 
-| Region | Maximum values per read | Default reads | Default writes |
-| --- | ---: | --- | --- |
-| `:c` (coils) | 2,000 | FC01 | FC05, FC15 |
-| `:i` (discrete inputs) | 2,000 | FC02 | Requires a custom function code |
-| `:hr` (holding registers) | 125 | FC03 | FC06, FC16 |
-| `:ir` (input registers) | 125 | FC04 | Requires a custom function code |
+| Region | Max read | Max multi-write | Default reads | Default writes |
+| --- | ---: | ---: | --- | --- |
+| `:c` (coils) | 2,000 | 1,968 | FC01 | FC05, FC15 |
+| `:i` (discrete inputs) | 2,000 | 1,968 | FC02 | Requires a custom function code |
+| `:hr` (holding registers) | 125 | 123 | FC03 | FC06, FC16 |
+| `:ir` (input registers) | 125 | 123 | FC04 | Requires a custom function code |
 
-The mapped region determines the read limit for TCP and RTU. A mapping
-with register-width responses also has a 125-value limit to fit the PDU.
+The mapped region determines the read limit for TCP and RTU, and multi-writes
+enforce Modbus V1.1b3 limits (`1..1,968` bits, `1..123` registers) on both client
+packing and server/slave request handling. A mapping with register-width responses
+also has a 125-value read limit to fit the PDU.
 
 Both callbacks support custom function codes. For example, this server
 stores two input registers in an Agent and exposes them through FC04,

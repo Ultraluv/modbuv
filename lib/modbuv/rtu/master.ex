@@ -46,8 +46,10 @@ defmodule Modbuv.Rtu.Master do
   @spec configure(pid(), keyword()) :: :ok
   def configure(pid, params), do: GenServer.call(pid, {:configure, params})
 
-  @doc "Opens the UART port for the configured TTY device."
-  @spec open(pid()) :: :ok
+  @fatal_serial_errors [:eio, :ebadf, :enodev, :enxio, :epipe, :closed]
+
+  @doc "Opens the UART port for the configured TTY device. Returns `:ok` on success or `{:error, reason}` on failure."
+  @spec open(pid()) :: :ok | {:error, term()}
   def open(pid), do: GenServer.call(pid, :open)
 
   @doc "Closes the UART port. Returns `:ok` and clears any pending command."
@@ -85,7 +87,7 @@ defmodule Modbuv.Rtu.Master do
 
     transport = Transport.resolve_transport(params, tty)
     {:ok, uart_pid} = transport.start_link()
-    status = open_uart(transport, uart_pid, tty, uart_opts)
+    {status, _} = open_uart(transport, uart_pid, tty, uart_opts)
 
     state = %__MODULE__{
       parent_pid: parent_pid,
@@ -111,10 +113,12 @@ defmodule Modbuv.Rtu.Master do
   end
 
   def handle_call(:open, _from, %__MODULE__{} = state) do
-    {:reply, :ok,
+    {status, reply} = open_uart(state.transport, state.uart_pid, state.tty, state.uart_opts)
+
+    {:reply, reply,
      %{
        state
-       | status: open_uart(state.transport, state.uart_pid, state.tty, state.uart_opts),
+       | status: status,
          generation: state.generation + 1
      }}
   end
@@ -247,12 +251,15 @@ defmodule Modbuv.Rtu.Master do
           timed_out_at =
             if result == {:error, :timeout}, do: System.monotonic_time(:millisecond), else: nil
 
-          {:reply, result, %{state | cmd: nil, last_cmd: frame, last_timed_out_at: timed_out_at}}
+          next_state = %{state | cmd: nil, last_cmd: frame, last_timed_out_at: timed_out_at}
+          next_state = maybe_close_on_fatal(next_state, result)
+          {:reply, result, next_state}
       end
     else
       {:error, reason} ->
         Telemetry.stop(metadata, started, {:error, reason}, stage: :send)
-        {:reply, {:error, reason}, state}
+        next_state = maybe_close_on_fatal(state, {:error, reason})
+        {:reply, {:error, reason}, next_state}
     end
   end
 
@@ -281,7 +288,7 @@ defmodule Modbuv.Rtu.Master do
 
     transport = Transport.resolve_transport(params, tty)
     {:ok, uart_pid} = transport.start_link()
-    status = open_uart(transport, uart_pid, tty, uart_opts)
+    {status, _} = open_uart(transport, uart_pid, tty, uart_opts)
 
     new_state = %__MODULE__{
       state
@@ -485,10 +492,17 @@ defmodule Modbuv.Rtu.Master do
     Telemetry.serial_open_stop(:master, tty, started, result)
 
     case result do
-      :ok -> :open
-      {:error, _reason} -> :closed
+      :ok -> {:open, :ok}
+      {:error, reason} -> {:closed, {:error, reason}}
     end
   end
+
+  defp maybe_close_on_fatal(state, {:error, reason}) when reason in @fatal_serial_errors do
+    _ = state.transport.close(state.uart_pid)
+    %{state | status: :closed, generation: state.generation + 1}
+  end
+
+  defp maybe_close_on_fatal(state, _result), do: state
 
   defp broadcast?({0, {_fc, :w, _width}, _address, _argument}), do: true
   defp broadcast?(_frame), do: false

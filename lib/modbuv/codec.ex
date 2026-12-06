@@ -284,10 +284,21 @@ defmodule Modbuv.Codec do
   defp validate_single_value!(:reg, _value),
     do: raise(ArgumentError, "register value out of range")
 
-  defp validate_multi_values!(width, values) when is_list(values) and values != [] do
-    validate_read_count!(width, length(values))
-    validate_values!(width, values)
+  defp validate_multi_values!(:bit, values)
+       when is_list(values) and length(values) in 1..1968 do
+    validate_values!(:bit, values)
   end
+
+  defp validate_multi_values!(:reg, values)
+       when is_list(values) and length(values) in 1..123 do
+    validate_values!(:reg, values)
+  end
+
+  defp validate_multi_values!(:bit, _values),
+    do: raise(ArgumentError, "write bit count must be in 1..1968")
+
+  defp validate_multi_values!(:reg, _values),
+    do: raise(ArgumentError, "write register count must be in 1..123")
 
   defp validate_multi_values!(_width, _values),
     do: raise(ArgumentError, "write values must be a non-empty list")

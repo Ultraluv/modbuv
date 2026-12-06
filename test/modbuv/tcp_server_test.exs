@@ -597,4 +597,49 @@ defmodule Modbuv.TcpServerTest do
     Modbuv.Tcp.Client.stop(newer)
     Server.stop(pid)
   end
+
+  test "tracks active TCP peer count and invokes connection_callback on connect and disconnect" do
+    test_pid = self()
+
+    {:ok, pid, port} =
+      start_server(
+        connection_callback: fn event, peer ->
+          send(test_pid, {:conn_event, event, peer})
+        end
+      )
+
+    assert 0 = Server.client_count(pid)
+
+    {:ok, client1} =
+      Modbuv.Tcp.Client.start_link(ip: {127, 0, 0, 1}, tcp_port: port, timeout: 1_000)
+
+    assert :ok = Modbuv.Tcp.Client.connect(client1)
+    assert_receive {:conn_event, :connected, %{ip: {127, 0, 0, 1}, port: _}}, 1_000
+    assert 1 = Server.client_count(pid)
+    assert [%{ip: {127, 0, 0, 1}, port: _}] = Server.clients(pid)
+
+    {:ok, client2} =
+      Modbuv.Tcp.Client.start_link(ip: {127, 0, 0, 1}, tcp_port: port, timeout: 1_000)
+
+    assert :ok = Modbuv.Tcp.Client.connect(client2)
+    assert_receive {:conn_event, :connected, %{ip: {127, 0, 0, 1}, port: _}}, 1_000
+    assert 2 = Server.client_count(pid)
+    assert length(Server.clients(pid)) == 2
+
+    Modbuv.Tcp.Client.stop(client1)
+    assert_receive {:conn_event, :disconnected, %{ip: {127, 0, 0, 1}, port: _}}, 1_000
+    assert 1 = Server.client_count(pid)
+
+    Modbuv.Tcp.Client.stop(client2)
+    assert_receive {:conn_event, :disconnected, %{ip: {127, 0, 0, 1}, port: _}}, 1_000
+    assert 0 = Server.client_count(pid)
+    assert [] == Server.clients(pid)
+
+    Server.stop(pid)
+
+    Process.flag(:trap_exit, true)
+
+    assert {:error, {:invalid_connection_callback, :bad}} =
+             Server.start_link(port: 0, model: @model, connection_callback: :bad)
+  end
 end

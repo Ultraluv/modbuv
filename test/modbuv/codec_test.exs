@@ -156,4 +156,17 @@ defmodule Modbuv.CodecParsingTest do
     assert_raise ArgumentError, fn -> Codec.pack_request({256, {3, :r, :reg}, 0, 1}) end
     assert_raise ArgumentError, fn -> Codec.pack_request({-1, {3, :r, :reg}, 0, 1}) end
   end
+
+  test "enforces Modbus multi-write limits (123 registers, 1968 coils)" do
+    assert is_binary(Codec.pack_request({1, {16, :w, :reg}, 0, List.duplicate(1, 123)}))
+    assert is_binary(Codec.pack_request({1, {15, :w, :bit}, 0, List.duplicate(1, 1968)}))
+
+    assert_raise ArgumentError, fn ->
+      Codec.pack_request({1, {16, :w, :reg}, 0, List.duplicate(1, 124)})
+    end
+
+    assert_raise ArgumentError, fn ->
+      Codec.pack_request({1, {15, :w, :bit}, 0, List.duplicate(1, 1969)})
+    end
+  end
 end
