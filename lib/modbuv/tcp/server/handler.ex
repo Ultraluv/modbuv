@@ -74,6 +74,7 @@ defmodule Modbuv.Tcp.Server.Handler do
   end
 
   defp handle_adu(adu, state) do
+    Telemetry.raw_frame(:rx, :tcp, adu)
     started = System.monotonic_time()
     <<transid::16, _::binary>> = adu
     unit = :binary.at(adu, 6)
@@ -175,7 +176,7 @@ defmodule Modbuv.Tcp.Server.Handler do
   defp execute_frame({unit, {fc, _, _}, _, _} = frame, region, transid, state) do
     case RequestCallbacks.execute(frame, region, state) do
       {:ok, values} ->
-        :gen_tcp.send(state.socket, Tcp.pack_res(frame, values, transid))
+        send_adu(state.socket, Tcp.pack_res(frame, values, transid))
 
       {:error, reason} ->
         send_exception(state.socket, unit, fc, reason, transid)
@@ -211,7 +212,13 @@ defmodule Modbuv.Tcp.Server.Handler do
   defp current_fc_map(%{fc_map: fc_map}), do: fc_map
 
   defp send_exception(socket, unit, fc, reason, transid) do
-    :gen_tcp.send(socket, Tcp.pack_exception(unit, fc, reason, transid))
+    send_adu(socket, Tcp.pack_exception(unit, fc, reason, transid))
+  end
+
+  defp send_adu(socket, adu) do
+    with :ok <- :gen_tcp.send(socket, adu) do
+      Telemetry.raw_frame(:tx, :tcp, adu)
+    end
   end
 
   defp notify(nil, _frame), do: :ok

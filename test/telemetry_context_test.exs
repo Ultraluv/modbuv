@@ -9,6 +9,7 @@ defmodule Modbuv.TelemetryContextTest do
     parent = self()
 
     events = [
+      [:modbuv, :raw_frame],
       [:modbuv, :connection, :connect, :stop],
       [:modbuv, :request, :start],
       [:modbuv, :request, :stop],
@@ -109,10 +110,25 @@ defmodule Modbuv.TelemetryContextTest do
                     %{role: :master, channel_id: "rtu_m", config_revision: 5, result: :ok}},
                    1_000
 
+    Modbuv.Telemetry.set_raw_frame_owner(self())
+    on_exit(fn -> Modbuv.Telemetry.set_raw_frame_owner(nil) end)
+
     assert {:ok, [99]} =
              Rtu.Master.request(master, {1, {3, :r, :reg}, 0, 1},
                telemetry_context: %{point_id: "p1", result: :spoofed_req}
              )
+
+    for direction <- [:tx, :rx] do
+      assert_receive {:telemetry, [:modbuv, :raw_frame], %{byte_size: size},
+                      %{
+                        channel_id: "rtu_m",
+                        direction: ^direction,
+                        transport: :virtual,
+                        bytes: bytes
+                      }}
+
+      assert size == byte_size(bytes)
+    end
 
     assert_receive {:telemetry, [:modbuv, :request, :stop], _,
                     %{

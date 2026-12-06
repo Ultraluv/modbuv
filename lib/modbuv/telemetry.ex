@@ -338,4 +338,55 @@ defmodule Modbuv.Telemetry do
   defp normalize_serial_reason(reason) when reason in [:ebusy, :eagain], do: :busy
   defp normalize_serial_reason(reason) when reason in [:einval, :enotty], do: :invalid_device
   defp normalize_serial_reason(reason), do: reason
+
+  @doc "Enables or disables raw frame telemetry for this library at runtime (default: false)."
+  def set_raw_frame(enabled) when is_boolean(enabled) do
+    :persistent_term.put({__MODULE__, :raw_frame}, enabled)
+  end
+
+  @doc "Enables raw frame telemetry while the given local capture process is alive."
+  def set_raw_frame_owner(owner) when is_pid(owner) and node(owner) == node() do
+    :persistent_term.put({__MODULE__, :raw_frame_owner}, owner)
+  end
+
+  def set_raw_frame_owner(nil) do
+    :persistent_term.erase({__MODULE__, :raw_frame_owner})
+    :ok
+  end
+
+  @doc false
+  def raw_frame_enabled? do
+    :persistent_term.get({__MODULE__, :raw_frame}, false) or
+      case :persistent_term.get({__MODULE__, :raw_frame_owner}, nil) do
+        nil -> false
+        pid -> Process.alive?(pid)
+      end
+  end
+
+  @doc false
+  def raw_frame(direction, transport, bytes, context \\ nil) do
+    if raw_frame_enabled?() do
+      event = [:modbuv, :raw_frame]
+      measurements = %{byte_size: byte_size(bytes)}
+
+      metadata = %{
+        direction: direction,
+        transport: transport,
+        bytes: bytes,
+        redacted?: false,
+        summary: nil
+      }
+
+      emit(event, measurements, merge_context(context, metadata))
+    end
+
+    :ok
+  end
+
+  @doc false
+  def raw_rtu_frame(direction, Modbuv.Rtu.Transport.Virtual, bytes, context),
+    do: raw_frame(direction, :virtual, bytes, context)
+
+  def raw_rtu_frame(direction, _transport, bytes, context),
+    do: raw_frame(direction, :rtu, bytes, context)
 end

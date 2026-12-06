@@ -190,6 +190,8 @@ defmodule Modbuv.Tcp.Client do
 
         case :gen_tcp.send(state.socket, adu) do
           :ok ->
+            Telemetry.raw_frame(:tx, :tcp, adu, req_ctx)
+
             if state.active do
               timer_ref =
                 if is_integer(state.timeout) and state.timeout > 0 do
@@ -304,6 +306,16 @@ defmodule Modbuv.Tcp.Client do
   defp process_adu(adu, state) do
     <<transid::16, _::binary>> = adu
 
+    if Telemetry.raw_frame_enabled?() do
+      context =
+        case Map.get(state.pending_started, transid) do
+          {_, metadata, _} -> metadata
+          nil -> nil
+        end
+
+      Telemetry.raw_frame(:rx, :tcp, adu, context)
+    end
+
     case Map.fetch(state.pending_msg, transid) do
       :error ->
         state
@@ -381,6 +393,7 @@ defmodule Modbuv.Tcp.Client do
           case :gen_tcp.recv(state.socket, length, body_remaining) do
             {:ok, body} ->
               adu = <<transid::16, protocol::16, length::16, body::binary>>
+              Telemetry.raw_frame(:rx, :tcp, adu, state.req_meta)
               result = parse_result(Tcp.parse_res(state.cmd, adu))
               new_state = finish_passive(state, result)
               {:reply, result, new_state}
@@ -406,7 +419,15 @@ defmodule Modbuv.Tcp.Client do
           body_remaining = time_remaining(deadline)
 
           case :gen_tcp.recv(state.socket, length, body_remaining) do
-            {:ok, _stale_body} ->
+            {:ok, stale_body} ->
+              if Telemetry.raw_frame_enabled?() do
+                Telemetry.raw_frame(
+                  :rx,
+                  :tcp,
+                  <<transid::16, protocol::16, length::16, stale_body::binary>>
+                )
+              end
+
               recv_confirmation(state, deadline)
 
             {:error, :timeout} ->

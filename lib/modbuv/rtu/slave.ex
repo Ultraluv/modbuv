@@ -177,7 +177,10 @@ defmodule Modbuv.Rtu.Slave do
   end
 
   def handle_call({:raw_write, data}, _from, state) do
-    state.transport.write(state.uart_pid, data)
+    with :ok <- state.transport.write(state.uart_pid, data) do
+      Telemetry.raw_rtu_frame(:tx, state.transport, data, nil)
+    end
+
     {:reply, :ok, state}
   end
 
@@ -214,6 +217,7 @@ defmodule Modbuv.Rtu.Slave do
   @impl true
   def handle_info({tag, _device, frame}, state)
       when tag in [:circuits_uart, :modbuv_transport] and is_binary(frame) do
+    Telemetry.raw_rtu_frame(:rx, state.transport, frame, nil)
     handle_frame(frame, state)
     {:noreply, state}
   end
@@ -402,7 +406,7 @@ defmodule Modbuv.Rtu.Slave do
   defp send_response(state, adu) do
     case state.transport.write(state.uart_pid, adu) do
       :ok ->
-        :ok
+        Telemetry.raw_rtu_frame(:tx, state.transport, adu, nil)
 
       {:error, reason} ->
         Logger.warning("Modbuv RTU slave write failed: #{inspect(reason)}")

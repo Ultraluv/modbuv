@@ -60,8 +60,11 @@ defmodule Modbuv.Rtu.Master do
     adu = Rtu.pack_req(frame)
 
     case Keyword.get(opts, :telemetry_context) do
-      nil -> GenServer.call(pid, {:request, frame, adu}, :infinity)
-      ctx -> GenServer.call(pid, {:request, frame, adu, Telemetry.normalize_context(ctx)}, :infinity)
+      nil ->
+        GenServer.call(pid, {:request, frame, adu}, :infinity)
+
+      ctx ->
+        GenServer.call(pid, {:request, frame, adu, Telemetry.normalize_context(ctx)}, :infinity)
     end
   end
 
@@ -169,6 +172,8 @@ defmodule Modbuv.Rtu.Master do
 
     with :ok <- state.transport.flush(state.uart_pid),
          :ok <- state.transport.write(state.uart_pid, adu) do
+      Telemetry.raw_rtu_frame(:tx, state.transport, adu, req_ctx)
+
       cond do
         broadcast?(frame) and state.active and state.turnaround_delay > 0 ->
           master = self()
@@ -217,7 +222,9 @@ defmodule Modbuv.Rtu.Master do
 
           {:ok, task_pid} =
             Task.start(fn ->
-              {result, stats} = read_reply_with_stats(transport, uart_pid, frame, timeout)
+              {result, stats} =
+                read_reply_with_stats(transport, uart_pid, frame, timeout, metadata)
+
               send(master, {:async_done, gen, req_ref, frame, result, stats})
             end)
 
@@ -233,7 +240,7 @@ defmodule Modbuv.Rtu.Master do
 
         true ->
           {result, stats} =
-            read_reply_with_stats(state.transport, state.uart_pid, frame, state.timeout)
+            read_reply_with_stats(state.transport, state.uart_pid, frame, state.timeout, metadata)
 
           Telemetry.stop(metadata, started, result, stage: :response, measurements: stats)
 
@@ -379,17 +386,32 @@ defmodule Modbuv.Rtu.Master do
     result
   end
 
-  defp read_reply_with_stats(transport, uart_pid, frame, timeout) do
+  defp read_reply_with_stats(transport, uart_pid, frame, timeout, context \\ nil) do
     deadline = System.monotonic_time(:millisecond) + timeout
-    read_loop(transport, uart_pid, frame, <<>>, deadline, %{crc_errors: 0, dropped_bytes: 0})
+
+    read_loop(
+      transport,
+      uart_pid,
+      frame,
+      <<>>,
+      deadline,
+      %{crc_errors: 0, dropped_bytes: 0},
+      context
+    )
   end
 
-  defp read_loop(transport, uart_pid, frame, buffer, deadline, stats) do
+  defp read_loop(transport, uart_pid, frame, buffer, deadline, stats, context) do
     case Rtu.response_length(frame, buffer) do
       {:ok, length} when byte_size(buffer) >= length ->
         adu = binary_part(buffer, 0, length)
 
-        case Rtu.parse_res(frame, adu) do
+        result = Rtu.parse_res(frame, adu)
+
+        unless result in [{:error, :ecrc}, {:error, :ebadresp}] do
+          Telemetry.raw_rtu_frame(:rx, transport, adu, context)
+        end
+
+        case result do
           values when is_list(values) ->
             {{:ok, values}, stats}
 
@@ -405,34 +427,34 @@ defmodule Modbuv.Rtu.Master do
                 dropped_bytes: stats.dropped_bytes + 1
             }
 
-            read_loop(transport, uart_pid, frame, rest, deadline, next_stats)
+            read_loop(transport, uart_pid, frame, rest, deadline, next_stats, context)
 
           {:error, :ebadresp} ->
             <<_drop, rest::binary>> = buffer
             next_stats = %{stats | dropped_bytes: stats.dropped_bytes + 1}
-            read_loop(transport, uart_pid, frame, rest, deadline, next_stats)
+            read_loop(transport, uart_pid, frame, rest, deadline, next_stats, context)
 
           {:error, reason} ->
             {{:error, reason}, stats}
         end
 
       {:ok, _length} ->
-        continue_read(transport, uart_pid, frame, buffer, deadline, stats)
+        continue_read(transport, uart_pid, frame, buffer, deadline, stats, context)
 
       :more ->
-        continue_read(transport, uart_pid, frame, buffer, deadline, stats)
+        continue_read(transport, uart_pid, frame, buffer, deadline, stats, context)
 
       {:error, :ebadresp} when byte_size(buffer) > 0 ->
         <<_drop, rest::binary>> = buffer
         next_stats = %{stats | dropped_bytes: stats.dropped_bytes + 1}
-        read_loop(transport, uart_pid, frame, rest, deadline, next_stats)
+        read_loop(transport, uart_pid, frame, rest, deadline, next_stats, context)
 
       {:error, reason} ->
         {{:error, reason}, stats}
     end
   end
 
-  defp continue_read(transport, uart_pid, frame, buffer, deadline, stats) do
+  defp continue_read(transport, uart_pid, frame, buffer, deadline, stats, context) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining <= 0 do
@@ -446,10 +468,10 @@ defmodule Modbuv.Rtu.Master do
           {{:error, reason}, stats}
 
         {:ok, {:partial, data}} ->
-          read_loop(transport, uart_pid, frame, buffer <> data, deadline, stats)
+          read_loop(transport, uart_pid, frame, buffer <> data, deadline, stats, context)
 
         {:ok, data} when is_binary(data) ->
-          read_loop(transport, uart_pid, frame, buffer <> data, deadline, stats)
+          read_loop(transport, uart_pid, frame, buffer <> data, deadline, stats, context)
 
         {:error, reason} ->
           {{:error, reason}, stats}

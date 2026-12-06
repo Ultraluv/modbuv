@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.15 - 2026-12-06
+
+- Added default-off, opt-in raw wire frame telemetry `[:modbuv, :raw_frame]` via `Modbuv.Telemetry.set_raw_frame/1` and `Modbuv.Telemetry.set_raw_frame_owner/1` across `Modbuv.Tcp.Client`, `Modbuv.Tcp.Server.Handler`, `Modbuv.Rtu.Master`, and `Modbuv.Rtu.Slave` (including `:virtual` transport), merging `telemetry_context` underneath native metadata (`direction: :tx | :rx`, `transport`, `bytes`, `redacted?: false`, `summary`).
+
 ## 0.1.14 - 2026-12-04
 
 - Added per-unit function-code maps for TCP request decoding and RTU framing and decoding.

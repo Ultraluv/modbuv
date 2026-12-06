@@ -32,7 +32,7 @@ Add `modbuv` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:modbuv, "~> 0.1.14"}
+    {:modbuv, "~> 0.1.15"}
   ]
 end
 ```
@@ -437,6 +437,7 @@ Modbuv.CRC.crc(<<0x01, 0x03, 0x00, 0x00, 0x00, 0x01>>) # => 0x0A84
     - `reason`: `nil` on `:ok`, or the underlying error/exception atom
     - `exception_code`: Modbus exception code (`1..11`) when `result == :exception`, otherwise `nil`
 - **Telemetry Context (`telemetry_context`)**: Pass an optional flat scalar `telemetry_context: %{...}` map to `Modbuv.Tcp.Client.start_link/2`, `Modbuv.Tcp.Server.start_link/2`, `Modbuv.Rtu.Master.start_link/2`, `Modbuv.Rtu.Slave.start_link/2`, or per-request via `Client.request/3` / `Master.request/3`. Caller context is merged underneath native library metadata so keys such as `:result`, `:stage`, and `:reason` are never overwritten.
+- **Opt-In Raw Frame Capture (`[:modbuv, :raw_frame]`)**: Disabled by default (`false`, zero steady-state overhead). Enable at runtime with `Modbuv.Telemetry.set_raw_frame(true)` or bind capture lifetime to a local sniffer process via `Modbuv.Telemetry.set_raw_frame_owner(pid)` (automatically disables if `pid` exits). Emits `%{byte_size: n}` and `%{direction: :tx | :rx, transport: :tcp | :rtu | :virtual, bytes: binary(), redacted?: false, summary: nil}` merged with `telemetry_context`.
 
 ```elixir
 :telemetry.attach(
