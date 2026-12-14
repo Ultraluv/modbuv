@@ -225,6 +225,11 @@ defmodule Modbuv.Rtu.Slave do
   def handle_info({tag, _device, {:error, :ecrc, raw}}, state)
       when tag in [:circuits_uart, :modbuv_transport] do
     started = System.monotonic_time()
+
+    if is_binary(raw) do
+      Telemetry.raw_rtu_frame(:rx, state.transport, raw, %{decode_error: true, reason: :ecrc})
+    end
+
     notify(state.parent_pid, {:slave_error, raw, :ecrc})
 
     slave = if is_binary(raw) and byte_size(raw) >= 1, do: :binary.at(raw, 0), else: nil
@@ -342,8 +347,7 @@ defmodule Modbuv.Rtu.Slave do
 
         units =
           state.model_pid
-          |> Shared.state()
-          |> Map.keys()
+          |> Shared.unit_ids()
           |> Enum.filter(fn unit ->
             unit_map = FcMap.for_unit(state.fc_map, state.unit_fc_maps, unit)
             unit in 1..247 and FcMap.lookup(unit_map, fc) == {:ok, entry}
@@ -413,7 +417,7 @@ defmodule Modbuv.Rtu.Slave do
   defp maybe_exception(_raw, _fc, _reason, _started, _state), do: :ok
 
   defp known_slave?(model_pid, slave) do
-    model_pid |> Shared.state() |> Map.has_key?(slave)
+    Shared.has_unit?(model_pid, slave)
   end
 
   defp send_response(state, adu) do

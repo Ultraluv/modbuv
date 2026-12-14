@@ -364,6 +364,23 @@ defmodule Modbuv.Telemetry do
   end
 
   @doc false
+  @spec server_connection_rejected(term(), term(), map() | nil) :: :ok
+  def server_connection_rejected(reason, max_children, context \\ nil) do
+    metadata = %{
+      transport: :tcp,
+      role: :server,
+      reason: reason,
+      max_children: max_children
+    }
+
+    emit(
+      [:modbuv, :tcp, :server, :connection, :rejected],
+      %{count: 1, system_time: System.system_time(:native)},
+      merge_context(context, metadata)
+    )
+  end
+
+  @doc false
   def raw_frame(direction, transport, bytes, context \\ nil) do
     if raw_frame_enabled?() do
       event = [:modbuv, :raw_frame]

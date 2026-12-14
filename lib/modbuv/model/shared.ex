@@ -13,6 +13,14 @@ defmodule Modbuv.Model.Shared do
   @spec state(pid()) :: map()
   def state(pid), do: Agent.get(pid, & &1)
 
+  @doc "Checks in O(1) whether `unit` exists in the shared model without copying the full model map."
+  @spec has_unit?(pid(), term()) :: boolean()
+  def has_unit?(pid, unit), do: Agent.get(pid, &Map.has_key?(&1, unit))
+
+  @doc "Returns the list of unit IDs present in the shared model without copying register values."
+  @spec unit_ids(pid()) :: [term()]
+  def unit_ids(pid), do: Agent.get(pid, &Map.keys/1)
+
   @spec apply(pid(), tuple(), Model.region()) :: term()
   def apply(pid, frame, region) do
     Agent.get_and_update(pid, fn model -> Model.apply(model, frame, region) end)

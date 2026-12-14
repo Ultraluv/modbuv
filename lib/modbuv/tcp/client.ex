@@ -442,8 +442,15 @@ defmodule Modbuv.Tcp.Client do
                close_socket(state, {:tcp_error, reason}, {:error, reason})}
           end
 
-        {:ok, _bad_header} ->
+        {:ok, bad_header} ->
           # Corrupted header - stream framing is invalid, must close socket
+          Telemetry.raw_frame(
+            :rx,
+            :tcp,
+            bad_header,
+            Map.merge(state.req_meta || %{}, %{decode_error: true, reason: :invalid_mbap_header})
+          )
+
           {:reply, {:error, :ebadresp}, close_socket(state, :protocol_error, {:error, :ebadresp})}
 
         {:error, :timeout} ->

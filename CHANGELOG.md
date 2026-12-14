@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.17 - 2026-12-14
+
+### Performance, Reliability & Telemetry
+- **O(1) Unit Existence Check in `Modbuv.Model.Shared`**:
+  - Added `Modbuv.Model.Shared.has_unit?/2` and `Modbuv.Model.Shared.unit_ids/1` and updated TCP server handlers and `Modbuv.Rtu.Slave` to avoid copying the entire register/coil map on every request.
+- **TCP Server Connection Rejection Telemetry & Accept Backoff**:
+  - Emitted `[:modbuv, :tcp, :server, :connection, :rejected]` (with `reason`, `max_children`, and `telemetry_context`) when `Modbuv.Tcp.Server` rejects connections at `max_children`, and added bounded backoff (`50ms..500ms`) on transient `:gen_tcp.accept/1` errors.
+- **TCP Server Handler Buffer Bounds & Backpressure Error Handling**:
+  - Added configurable `:max_buffer_bytes` (default `65_536`) on `Modbuv.Tcp.Server` handlers and explicit `:inet.setopts/2` error handling.
+- **Raw Frame Telemetry on Decode Errors**:
+  - Emitted `[:modbuv, :raw_frame]` with `decode_error: true` and `reason` on corrupted MBAP headers in `Modbuv.Tcp.Client` and `:ecrc` frames in `Modbuv.Rtu.Slave` when raw frame capture is enabled.
+
 ## 0.1.16 - 2026-12-07
 
 ### Features & Fixes

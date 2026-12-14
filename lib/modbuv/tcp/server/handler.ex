@@ -40,6 +40,7 @@ defmodule Modbuv.Tcp.Server.Handler do
       peer: peer_info(socket),
       notified_connected: false,
       unknown_unit: Map.get(opts, :unknown_unit, :ignore),
+      max_buffer_bytes: Map.get(opts, :max_buffer_bytes, 65_536),
       buffer: <<>>
     }
 
@@ -48,17 +49,35 @@ defmodule Modbuv.Tcp.Server.Handler do
 
   @impl true
   def handle_info(:socket_ready, state) do
-    :inet.setopts(state.socket, active: :once)
-    register_peer(state.peers_table, state.peer)
-    notify_connection(state.connection_callback, :connected, state.peer)
-    {:noreply, %{state | notified_connected: true}, state.timeout}
+    case :inet.setopts(state.socket, active: :once) do
+      :ok ->
+        register_peer(state.peers_table, state.peer)
+        notify_connection(state.connection_callback, :connected, state.peer)
+        {:noreply, %{state | notified_connected: true}, state.timeout}
+
+      {:error, _reason} ->
+        {:stop, :normal, state}
+    end
   end
 
   def handle_info({:tcp, _socket, data}, state) do
-    {adus, buffer} = Tcp.split_adus(state.buffer <> data)
-    Enum.each(adus, &handle_adu(&1, state))
-    :inet.setopts(state.socket, active: :once)
-    {:noreply, %{state | buffer: buffer}, state.timeout}
+    combined = state.buffer <> data
+
+    if byte_size(combined) > state.max_buffer_bytes do
+      {:stop, :normal, %{state | buffer: <<>>}}
+    else
+      {adus, buffer} = Tcp.split_adus(combined)
+      Enum.each(adus, &handle_adu(&1, state))
+
+      if byte_size(buffer) > state.max_buffer_bytes do
+        {:stop, :normal, %{state | buffer: <<>>}}
+      else
+        case :inet.setopts(state.socket, active: :once) do
+          :ok -> {:noreply, %{state | buffer: buffer}, state.timeout}
+          {:error, _reason} -> {:stop, :normal, %{state | buffer: buffer}}
+        end
+      end
+    end
   end
 
   def handle_info({:set_fc_map, new_fc_map}, state) when is_map(new_fc_map) do
@@ -246,7 +265,7 @@ defmodule Modbuv.Tcp.Server.Handler do
   defp region({:w, _width, region, _mode}), do: region
 
   defp known_slave?(model_pid, unit) do
-    model_pid |> Shared.state() |> Map.has_key?(unit)
+    Shared.has_unit?(model_pid, unit)
   end
 
   defp current_fc_map(%{fc_map_table: table}) when not is_nil(table) do

@@ -126,12 +126,16 @@ defmodule Modbuv.Tcp.Server do
         unknown_unit: unknown_unit,
         unit_fc_maps: unit_fc_maps,
         fc_map_table: fc_map_table,
+        max_buffer_bytes: Keyword.get(params, :max_buffer_bytes, 65_536),
         telemetry_context: telemetry_context
       }
 
+      max_children = Keyword.get(sup_opts, :max_children, :infinity)
+
       {:ok, acceptor} =
         Task.start_link(fn ->
-          accept_loop(listen, sup, handler_opts)
+          Telemetry.put_context(telemetry_context)
+          accept_loop(listen, sup, handler_opts, max_children, 50)
         end)
 
       state = %{
@@ -239,7 +243,7 @@ defmodule Modbuv.Tcp.Server do
     :ok
   end
 
-  defp accept_loop(listen, sup, handler_opts) do
+  defp accept_loop(listen, sup, handler_opts, max_children, backoff_ms) do
     case :gen_tcp.accept(listen) do
       {:ok, socket} ->
         case DynamicSupervisor.start_child(sup, {Handler, {socket, handler_opts}}) do
@@ -253,17 +257,24 @@ defmodule Modbuv.Tcp.Server do
                 DynamicSupervisor.terminate_child(sup, handler)
             end
 
-          {:error, _reason} ->
+          {:error, reason} ->
+            Telemetry.server_connection_rejected(
+              reason,
+              max_children,
+              handler_opts.telemetry_context
+            )
+
             :gen_tcp.close(socket)
         end
 
-        accept_loop(listen, sup, handler_opts)
+        accept_loop(listen, sup, handler_opts, max_children, 50)
 
       {:error, :closed} ->
         :ok
 
       {:error, _reason} ->
-        accept_loop(listen, sup, handler_opts)
+        Process.sleep(backoff_ms)
+        accept_loop(listen, sup, handler_opts, max_children, min(backoff_ms * 2, 500))
     end
   end
 
