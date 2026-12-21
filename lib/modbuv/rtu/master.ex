@@ -396,18 +396,23 @@ defmodule Modbuv.Rtu.Master do
   defp read_reply_with_stats(transport, uart_pid, frame, timeout, context \\ nil) do
     deadline = System.monotonic_time(:millisecond) + timeout
 
-    read_loop(
+    scan_buffer(
       transport,
       uart_pid,
       frame,
       <<>>,
       deadline,
       %{crc_errors: 0, dropped_bytes: 0},
-      context
+      context,
+      :receiving
     )
   end
 
-  defp read_loop(transport, uart_pid, frame, buffer, deadline, stats, context) do
+  defp scan_buffer(_transport, _uart_pid, _frame, <<>>, _deadline, stats, _context, :final) do
+    {{:error, :timeout}, stats}
+  end
+
+  defp scan_buffer(transport, uart_pid, frame, buffer, deadline, stats, context, phase) do
     case Rtu.response_length(frame, buffer) do
       {:ok, length} when byte_size(buffer) >= length ->
         adu = binary_part(buffer, 0, length)
@@ -434,51 +439,87 @@ defmodule Modbuv.Rtu.Master do
                 dropped_bytes: stats.dropped_bytes + 1
             }
 
-            read_loop(transport, uart_pid, frame, rest, deadline, next_stats, context)
+            scan_buffer(transport, uart_pid, frame, rest, deadline, next_stats, context, phase)
 
           {:error, :ebadresp} ->
             <<_drop, rest::binary>> = buffer
             next_stats = %{stats | dropped_bytes: stats.dropped_bytes + 1}
-            read_loop(transport, uart_pid, frame, rest, deadline, next_stats, context)
+            scan_buffer(transport, uart_pid, frame, rest, deadline, next_stats, context, phase)
 
           {:error, reason} ->
             {{:error, reason}, stats}
         end
 
       {:ok, _length} ->
-        continue_read(transport, uart_pid, frame, buffer, deadline, stats, context)
+        handle_incomplete(transport, uart_pid, frame, buffer, deadline, stats, context, phase)
 
       :more ->
-        continue_read(transport, uart_pid, frame, buffer, deadline, stats, context)
+        handle_incomplete(transport, uart_pid, frame, buffer, deadline, stats, context, phase)
 
       {:error, :ebadresp} when byte_size(buffer) > 0 ->
         <<_drop, rest::binary>> = buffer
         next_stats = %{stats | dropped_bytes: stats.dropped_bytes + 1}
-        read_loop(transport, uart_pid, frame, rest, deadline, next_stats, context)
+        scan_buffer(transport, uart_pid, frame, rest, deadline, next_stats, context, phase)
 
       {:error, reason} ->
         {{:error, reason}, stats}
     end
   end
 
+  defp handle_incomplete(transport, uart_pid, frame, buffer, deadline, stats, context, :receiving) do
+    continue_read(transport, uart_pid, frame, buffer, deadline, stats, context)
+  end
+
+  defp handle_incomplete(
+         transport,
+         uart_pid,
+         frame,
+         <<_drop, rest::binary>>,
+         deadline,
+         stats,
+         context,
+         :final
+       ) do
+    next_stats = %{stats | dropped_bytes: stats.dropped_bytes + 1}
+    scan_buffer(transport, uart_pid, frame, rest, deadline, next_stats, context, :final)
+  end
+
   defp continue_read(transport, uart_pid, frame, buffer, deadline, stats, context) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining <= 0 do
-      {{:error, :timeout}, stats}
+      scan_buffer(transport, uart_pid, frame, buffer, deadline, stats, context, :final)
     else
       case transport.read(uart_pid, remaining) do
         {:ok, ""} ->
-          {{:error, :timeout}, stats}
+          scan_buffer(transport, uart_pid, frame, buffer, deadline, stats, context, :final)
 
         {:ok, {:error, reason, _message}} ->
           {{:error, reason}, stats}
 
         {:ok, {:partial, data}} ->
-          read_loop(transport, uart_pid, frame, buffer <> data, deadline, stats, context)
+          scan_buffer(
+            transport,
+            uart_pid,
+            frame,
+            buffer <> data,
+            deadline,
+            stats,
+            context,
+            :receiving
+          )
 
         {:ok, data} when is_binary(data) ->
-          read_loop(transport, uart_pid, frame, buffer <> data, deadline, stats, context)
+          scan_buffer(
+            transport,
+            uart_pid,
+            frame,
+            buffer <> data,
+            deadline,
+            stats,
+            context,
+            :receiving
+          )
 
         {:error, reason} ->
           {{:error, reason}, stats}

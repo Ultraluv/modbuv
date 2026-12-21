@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.18 - 2026-12-21
+
+### Fixes
+- **RTU Master Deadline Resynchronization (`Modbuv.Rtu.Master`)**:
+  - Added a final in-memory buffer resynchronization scan (`:final` phase in `scan_buffer/8`) on both timeout paths (`remaining <= 0` and empty read `{:ok, ""}`) so that a valid complete exception or response frame following an incomplete/stale matching header is recovered instead of being misreported as `{:error, :timeout}`.
+  - Preserves exact non-premature waiting while receiving (e.g., 8-byte shared prefix vs 85-byte normal reply), preserves real transport I/O errors, emits raw RX telemetry only for the selected frame, and tracks `dropped_bytes` / `crc_errors` accurately.
+  - Added comprehensive passive and active regression tests in `test/modbuv/rtu_master_resync_test.exs` (including VirtualBus real-clock repro, all 128 paired 8/85-byte splits, boundary cases, and fixed-seed multi-FC replay).
+
 ## 0.1.17 - 2026-12-14
 
 ### Performance, Reliability & Telemetry
